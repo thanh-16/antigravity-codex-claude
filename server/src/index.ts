@@ -98,6 +98,7 @@ const OpenAiCompatPresetEnum = z.enum([
 
 const PanelStatusSchema = z.object({
   verify_live: z.boolean().optional().default(false),
+  refresh_quota: z.boolean().optional().default(false),
 });
 
 const CodexAskSchema = z.object({
@@ -244,7 +245,8 @@ function mergeRecentActivities(
 }
 
 async function buildUnifiedStatusPayload(
-  verifyLive: boolean
+  verifyLive: boolean,
+  refreshQuota = false
 ): Promise<PanelSnapshotPayload> {
   const codexBin = resolveCodexBinarySafe();
   const claudeBin = resolveClaudeBinarySafe();
@@ -329,6 +331,27 @@ async function buildUnifiedStatusPayload(
     }
   }
 
+  if (codexBin.binary) {
+    const latestState = poolManager.loadState();
+    await Promise.allSettled(
+      refreshedCodex.accounts.map(async (entry) => {
+        if (!entry.isEnabled || !entry.hasAuthFile) {
+          entry.quota = null;
+          return;
+        }
+        const rec = latestState.accounts.find((a) => a.alias === entry.alias);
+        if (!rec) {
+          entry.quota = null;
+          return;
+        }
+        entry.quota = await codexRunner.fetchAccountQuota(
+          rec,
+          refreshQuota || verifyLive
+        );
+      })
+    );
+  }
+
   const refreshedClaude = providerStore.buildClaudeSectionSnapshot(
     claudeBin.binary,
     claudeBin.error
@@ -366,7 +389,7 @@ async function buildUnifiedStatusPayload(
 const mcpServer = new Server(
   {
     name: "chatgpt-codex",
-    version: "2.1.0",
+    version: "2.2.0",
   },
   {
     capabilities: {
@@ -429,6 +452,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "boolean",
               default: false,
               description: "Đặt true để kiểm tra kết nối sống cho các nhà cung cấp đang bật.",
+            },
+            refresh_quota: {
+              type: "boolean",
+              default: false,
+              description: "Đặt true để ép đọc lại hạn mức phần trăm 5h/7d trực tiếp từ OpenAI (bỏ cache 60s).",
             },
           },
         },
@@ -545,6 +573,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
           type: "object",
           properties: {
             verify_live: { type: "boolean", default: false },
+            refresh_quota: { type: "boolean", default: false },
           },
         },
         _meta: {
@@ -680,7 +709,10 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     if (name === "codex_panel" || name === "codex_accounts_status") {
       const parsed = PanelStatusSchema.parse(rawArgs ?? {});
-      const payload = await buildUnifiedStatusPayload(parsed.verify_live);
+      const payload = await buildUnifiedStatusPayload(
+        parsed.verify_live,
+        parsed.refresh_quota
+      );
       return {
         content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
         structuredContent: payload,
@@ -780,6 +812,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             parsed.label,
             parsed.model
           );
+          codexRunner.invalidateQuotaCache(targetAlias);
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: JSON.stringify(launch, null, 2) }],
@@ -813,7 +846,8 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
           const rec = state.accounts.find((a) => a.alias === normalized);
           if (!rec) throw new Error(`Không tìm thấy tài khoản Codex '${normalized}'.`);
           const live = await codexRunner.probeAccountLive(rec, state.defaultModel);
-          const fresh = await buildUnifiedStatusPayload(false);
+          codexRunner.invalidateQuotaCache(normalized);
+          const fresh = await buildUnifiedStatusPayload(false, false);
           const entry = fresh.accounts.find((a) => a.alias === normalized);
           if (entry) {
             entry.liveProbeStatus = live.status;
@@ -881,7 +915,8 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         case "clear_cooldown": {
           const cleared = poolManager.clearCooldownAndErrors(parsed.alias);
-          const fresh = await buildUnifiedStatusPayload(false);
+          codexRunner.invalidateQuotaCache(cleared.normalizedAlias ?? undefined);
+          const fresh = await buildUnifiedStatusPayload(false, false);
           return {
             content: [
               {
@@ -895,6 +930,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         case "remove_account": {
           if (!parsed.alias) throw new Error("Cần truyền 'alias'.");
           const removed = poolManager.removeAccount(parsed.alias);
+          codexRunner.invalidateQuotaCache(removed.alias);
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: `Đã gỡ tài khoản Codex '${removed.alias}'.` }],
@@ -1155,7 +1191,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function bootstrapServer(): Promise<void> {
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  console.error("Codex, Claude & Multi-Provider MCP App Server v2.0.0 running on stdio.");
+  console.error("Codex, Claude & Multi-Provider MCP App Server v2.2.0 running on stdio.");
 }
 
 bootstrapServer().catch((fatalErr: unknown) => {

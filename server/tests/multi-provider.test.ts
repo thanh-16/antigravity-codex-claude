@@ -11,7 +11,11 @@ import {
   parseClaudeJsonOutput,
   type ClaudeProcessInvocation,
 } from "../src/claude-runner.js";
-import { CodexRunner } from "../src/codex-runner.js";
+import {
+  CodexRunner,
+  defaultCodexQuotaFetcher,
+  parseCodexQuotaPayload,
+} from "../src/codex-runner.js";
 import { classifyCodexFailure } from "../src/error-classifier.js";
 import {
   OpenAiCompatRunner,
@@ -561,5 +565,234 @@ describe("Multi-Provider (Claude Code & OpenAI-Compatible) Security & Failover S
       claudeSnap.accounts.find((a) => a.alias === "claude-2")?.label,
       "Claude Pro Team"
     );
+  });
+
+  it("parses Codex quota payloads without leaking PII, caches for 60s, and deduplicates concurrent fetches", async () => {
+    const fixedNow = new Date("2026-12-29T14:30:00.000Z");
+    const parsed = parseCodexQuotaPayload(
+      {
+        account: {
+          type: "chatgpt",
+          email: "private-user@example.com",
+          planType: "team",
+          workspaceName: "Acme Workspace",
+        },
+      },
+      {
+        ordinaryUsageAllowed: true,
+        accountId: "secret-account-uuid-1234",
+        rateLimits: {
+          primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1798558239 },
+          secondary: { usedPercent: 105, windowDurationMins: 10080, resetsAt: 1799117885 },
+          credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+          planType: "team",
+        },
+      },
+      {
+        summary: { lifetimeTokens: 123456789 },
+        dailyUsageBuckets: [
+          { startDate: "2026-12-28", tokens: 9000 },
+          { startDate: "2026-12-29", tokens: 21245389 },
+        ],
+      },
+      fixedNow
+    );
+
+    assert.ok(parsed);
+    assert.strictEqual(parsed.planType, "team");
+    assert.strictEqual(parsed.primary?.usedPercent, 12);
+    assert.strictEqual(parsed.primary?.remainingPercent, 88);
+    assert.strictEqual(parsed.primary?.windowDurationMins, 300);
+    assert.strictEqual(parsed.primary?.resetsAtUtc, new Date(1798558239 * 1000).toISOString());
+    // Out-of-bounds usedPercent clamps cleanly to [0, 100]
+    assert.strictEqual(parsed.secondary?.usedPercent, 100);
+    assert.strictEqual(parsed.secondary?.remainingPercent, 0);
+    assert.strictEqual(parsed.hasCredits, true);
+    assert.strictEqual(parsed.creditBalance, "12.50");
+    assert.strictEqual(parsed.todayTokens, 21245389);
+    assert.strictEqual(parsed.lifetimeTokens, 123456789);
+    // Strict PII & org-name exclusion check
+    const serialized = JSON.stringify(parsed);
+    assert.strictEqual(serialized.includes("private-user@example.com"), false);
+    assert.strictEqual(serialized.includes("secret-account-uuid-1234"), false);
+    assert.strictEqual(serialized.includes("Acme Workspace"), false);
+    assert.strictEqual(parseCodexQuotaPayload(null, null, null, fixedNow), null);
+
+    // Cache + in-flight deduplication + disabled/no-auth/mtime/invalidation/error edge cases
+    const root = createTempDir("codex-quota-cache-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+
+    const pool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    const accNoAuth = pool.ensureAccountEntry("acc-no-auth");
+    const accDisabled = pool.ensureAccountEntry("acc-disabled");
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"tokens":{}}', "utf8");
+    fs.writeFileSync(path.join(accDisabled.codexHomePath, "auth.json"), '{"tokens":{}}', "utf8");
+    pool.toggleAccount("acc-disabled", false);
+
+    let fetchCount = 0;
+    let shouldReject = false;
+    let customDelayMs = 25;
+    let customPrimaryRemaining = 88;
+    const runner = new CodexRunner(
+      pool,
+      undefined,
+      "mock-codex.exe",
+      () => [],
+      async () => {
+        fetchCount += 1;
+        const myRemaining = customPrimaryRemaining;
+        await new Promise((r) => setTimeout(r, customDelayMs));
+        if (shouldReject) {
+          throw new Error("simulated app-server failure");
+        }
+        return {
+          ...parsed,
+          primary: { ...parsed.primary!, remainingPercent: myRemaining },
+        };
+      }
+    );
+
+    // Missing auth.json & disabled accounts -> 0 spawns
+    assert.strictEqual(await runner.fetchAccountQuota(accNoAuth, false), null);
+    const disabledRec = pool.loadState().accounts.find((a) => a.alias === "acc-disabled")!;
+    assert.strictEqual(await runner.fetchAccountQuota(disabledRec, false), null);
+    assert.strictEqual(fetchCount, 0);
+
+    const defAcc = pool.loadState().accounts[0]!;
+    // Concurrent fetches share a single in-flight call
+    const [q1, q2] = await Promise.all([
+      runner.fetchAccountQuota(defAcc, false),
+      runner.fetchAccountQuota(defAcc, false),
+    ]);
+    assert.strictEqual(fetchCount, 1);
+    assert.strictEqual(q1?.primary?.remainingPercent, 88);
+    assert.strictEqual(q2?.primary?.remainingPercent, 88);
+
+    // Subsequent call within TTL hits cache
+    const q3 = await runner.fetchAccountQuota(defAcc, false);
+    assert.strictEqual(fetchCount, 1);
+    assert.strictEqual(q3?.primary?.remainingPercent, 88);
+
+    // Changing auth.json mtimeMs invalidates cached entry automatically
+    const futureTime = new Date(Date.now() + 5000);
+    fs.utimesSync(path.join(codexHome, "auth.json"), futureTime, futureTime);
+    await runner.fetchAccountQuota(defAcc, false);
+    assert.strictEqual(fetchCount, 2);
+
+    // Force refresh while an older in-flight fetch is running must NOT reuse old promise or get overwritten by it
+    customDelayMs = 60;
+    customPrimaryRemaining = 40;
+    runner.invalidateQuotaCache("default");
+    const slowOldPromise = runner.fetchAccountQuota(defAcc, false);
+    await new Promise((r) => setTimeout(r, 10));
+    customDelayMs = 5;
+    customPrimaryRemaining = 95;
+    const freshResult = await runner.fetchAccountQuota(defAcc, true);
+    assert.strictEqual(freshResult?.primary?.remainingPercent, 95);
+    await slowOldPromise;
+    // Cache must retain 95 (not overwritten by stale slowOldPromise 40!)
+    const afterStale = await runner.fetchAccountQuota(defAcc, false);
+    assert.strictEqual(afterStale?.primary?.remainingPercent, 95);
+
+    // Rejected quotaFetcher resolves safely to null and caches negative result
+    shouldReject = true;
+    runner.invalidateQuotaCache("default");
+    const countBeforeErr = fetchCount;
+    assert.strictEqual(await runner.fetchAccountQuota(defAcc, false), null);
+    assert.strictEqual(fetchCount, countBeforeErr + 1);
+    assert.strictEqual(await runner.fetchAccountQuota(defAcc, false), null);
+    assert.strictEqual(fetchCount, countBeforeErr + 1);
+  });
+
+  it("handles real stdio JSON-RPC handshake, initialize errors, partial RPC errors, and timeouts in defaultCodexQuotaFetcher", async () => {
+    const root = createTempDir("codex-appserver-stdio-");
+    const scriptPath = path.join(root, "fake-app-server.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        'import readline from "node:readline";',
+        'const mode = process.env.FAKE_MODE || "ok";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === 1) {',
+        '    if (mode === "init_err") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "unsupported" } }));',
+        '      return;',
+        '    }',
+        '    if (mode === "hang") return;',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { userAgent: "fake" } }));',
+        '  } else if (msg.id === 2) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: { type: "chatgpt", planType: "plus", email: "hidden@example.com" } } }));',
+        '  } else if (msg.id === 3) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { ordinaryUsageAllowed: true, rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1798558239 }, secondary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: 1799117885 }, planType: "plus" } } }));',
+        '  } else if (msg.id === 4) {',
+        '    if (mode === "partial_err") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 4, error: { code: -32601, message: "method not found" } }));',
+        '      return;',
+        '    }',
+        '    const today = new Date().toISOString().slice(0, 10);',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 4, result: { summary: { lifetimeTokens: 500000 }, dailyUsageBuckets: [{ startDate: today, tokens: 42000 }] } }));',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8"
+    );
+
+    const runFake = async (mode: string, timeoutMs = 4000) => {
+      const helperPath = path.join(root, `run-${mode}.mjs`);
+      fs.writeFileSync(
+        helperPath,
+        `process.env.FAKE_MODE = ${JSON.stringify(mode)}; await import(${JSON.stringify(
+          `file://${scriptPath.replace(/\\/g, "/")}`
+        )});`,
+        "utf8"
+      );
+      return await defaultCodexQuotaFetcher({
+        executablePath: process.execPath,
+        prefixArgs: [helperPath],
+        codexHomePath: root,
+        timeoutMs,
+      });
+    };
+
+    // 1. Full 3-RPC happy path
+    const okQuota = await runFake("ok");
+    assert.ok(okQuota);
+    assert.strictEqual(okQuota.planType, "plus");
+    assert.strictEqual(okQuota.primary?.remainingPercent, 75);
+    assert.strictEqual(okQuota.secondary?.remainingPercent, 95);
+    assert.strictEqual(okQuota.todayTokens, 42000);
+    assert.strictEqual(JSON.stringify(okQuota).includes("hidden@example.com"), false);
+
+    // 2. initialize error MUST settle quickly instead of waiting full timeout
+    const t0 = Date.now();
+    const errQuota = await runFake("init_err", 5000);
+    assert.strictEqual(errQuota, null);
+    assert.ok(Date.now() - t0 < 2000, "initialize error must exit fast");
+
+    // 3. Partial RPC error (account/usage/read unsupported) still returns rateLimits
+    const partialQuota = await runFake("partial_err");
+    assert.ok(partialQuota);
+    assert.strictEqual(partialQuota.primary?.remainingPercent, 75);
+    assert.strictEqual(partialQuota.todayTokens, null);
+
+    // 4. Hung server settles cleanly on timeout
+    const t1 = Date.now();
+    const hungQuota = await runFake("hang", 250);
+    assert.strictEqual(hungQuota, null);
+    assert.ok(Date.now() - t1 < 2000);
+  });
+
+  it("bundles dark-safe custom dropdown and explicit light-theme overrides into studio.html", () => {
+    const htmlPath = path.resolve(process.cwd(), "dist", "studio.html");
+    const html = fs.readFileSync(htmlPath, "utf8");
+    assert.strictEqual(html.includes(".dropdown-trigger"), true);
+    assert.strictEqual(html.includes(".dropdown-menu"), true);
+    assert.strictEqual(html.includes(':root[data-theme="light"]'), true);
+    assert.strictEqual(html.includes(".quota-strip"), true);
   });
 });

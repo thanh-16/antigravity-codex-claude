@@ -106,6 +106,26 @@ export interface LoginLaunchResult {
   instructions: string;
 }
 
+export interface RateLimitWindowSnapshot {
+  usedPercent: number;
+  remainingPercent: number;
+  windowDurationMins: number | null;
+  resetsAtUtc: string | null;
+}
+
+export interface AccountQuotaSnapshot {
+  fetchedAtUtc: string;
+  planType: string | null;
+  ordinaryUsageAllowed: boolean;
+  primary: RateLimitWindowSnapshot | null;
+  secondary: RateLimitWindowSnapshot | null;
+  hasCredits: boolean;
+  unlimitedCredits: boolean;
+  creditBalance: string | null;
+  todayTokens: number | null;
+  lifetimeTokens: number | null;
+}
+
 export interface AccountHealthEntry {
   alias: string;
   label: string;
@@ -122,6 +142,7 @@ export interface AccountHealthEntry {
   lastUsedUtc: string | null;
   lastErrorSummary: string | null;
   tokenUsage: TokenUsageMetrics;
+  quota?: AccountQuotaSnapshot | null;
   liveProbeStatus?: "NOT_PROBED" | "OK" | "AUTH_EXPIRED" | "RATE_LIMIT" | "ERROR";
   liveProbeDetail?: string;
 }

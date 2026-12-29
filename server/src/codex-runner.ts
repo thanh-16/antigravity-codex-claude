@@ -3,12 +3,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   AccountPoolManager,
   addTokenUsage,
   createZeroTokenUsage,
 } from "./account-pool.js";
-import { resolveCodexBinary } from "./binary-resolver.js";
+import { resolveCodexBinary, resolveCodexBinarySafe } from "./binary-resolver.js";
 import { classifyCodexFailure, stripAnsiCodes } from "./error-classifier.js";
 import {
   assertValidImageMagicBytes,
@@ -19,6 +20,7 @@ import {
   isSensitiveFilename,
 } from "./path-guard.js";
 import type {
+  AccountQuotaSnapshot,
   AccountRecord,
   ActivityKind,
   CodexAskOptions,
@@ -26,6 +28,7 @@ import type {
   CodexRunSuccess,
   FailoverHop,
   FailureClassification,
+  RateLimitWindowSnapshot,
   ReasoningEffort,
   TokenUsageMetrics,
 } from "./types.js";
@@ -54,8 +57,334 @@ export type ProcessExecutorFn = (
   invocation: RawProcessInvocation
 ) => Promise<RawProcessOutcome>;
 
+export interface CodexQuotaFetchInvocation {
+  executablePath: string;
+  prefixArgs: string[];
+  codexHomePath: string;
+  timeoutMs: number;
+}
+
+export type CodexQuotaFetcherFn = (
+  invocation: CodexQuotaFetchInvocation
+) => Promise<AccountQuotaSnapshot | null>;
+
 const MAX_CAPTURED_STREAM_CHARS = 512 * 1024;
+const QUOTA_CACHE_TTL_MS = 60_000;
+const QUOTA_ERROR_CACHE_TTL_MS = 15_000;
 const activeRunnerChildren = new Set<ChildProcess>();
+
+function parseRateLimitWindow(raw: unknown): RateLimitWindowSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as {
+    usedPercent?: unknown;
+    windowDurationMins?: unknown;
+    resetsAt?: unknown;
+  };
+  if (typeof obj.usedPercent !== "number" || !Number.isFinite(obj.usedPercent)) {
+    return null;
+  }
+  const usedPercent = Math.max(0, Math.min(100, Math.round(obj.usedPercent)));
+  const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+  const windowDurationMins =
+    typeof obj.windowDurationMins === "number" &&
+    Number.isFinite(obj.windowDurationMins) &&
+    obj.windowDurationMins > 0
+      ? Math.round(obj.windowDurationMins)
+      : null;
+  let resetsAtUtc: string | null = null;
+  if (typeof obj.resetsAt === "number" && Number.isFinite(obj.resetsAt) && obj.resetsAt > 0) {
+    const dt = new Date(obj.resetsAt * 1000);
+    if (!Number.isNaN(dt.getTime())) {
+      resetsAtUtc = dt.toISOString();
+    }
+  }
+  return {
+    usedPercent,
+    remainingPercent,
+    windowDurationMins,
+    resetsAtUtc,
+  };
+}
+
+function formatLocalDateYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function parseCodexQuotaPayload(
+  rawAccountResult: unknown,
+  rawRateLimitsResult: unknown,
+  rawUsageResult: unknown,
+  now: Date = new Date()
+): AccountQuotaSnapshot | null {
+  const accountObj =
+    rawAccountResult && typeof rawAccountResult === "object"
+      ? ((rawAccountResult as { account?: Record<string, unknown> }).account ?? null)
+      : null;
+
+  const rlWrapper =
+    rawRateLimitsResult && typeof rawRateLimitsResult === "object"
+      ? (rawRateLimitsResult as {
+          ordinaryUsageAllowed?: unknown;
+          rateLimits?: Record<string, unknown> | null;
+        })
+      : null;
+  const rl = rlWrapper?.rateLimits ?? null;
+
+  const primary = parseRateLimitWindow(rl?.primary);
+  const secondary = parseRateLimitWindow(rl?.secondary);
+
+  const rawPlan =
+    typeof rl?.planType === "string" && rl.planType.trim().length > 0
+      ? rl.planType.trim()
+      : typeof accountObj?.planType === "string" && accountObj.planType.trim().length > 0
+        ? accountObj.planType.trim()
+        : null;
+  const planType = rawPlan ? rawPlan.slice(0, 40) : null;
+
+  const creditsObj =
+    rl?.credits && typeof rl.credits === "object"
+      ? (rl.credits as {
+          hasCredits?: unknown;
+          unlimited?: unknown;
+          balance?: unknown;
+        })
+      : null;
+
+  const hasCredits = creditsObj?.hasCredits === true;
+  const unlimitedCredits = creditsObj?.unlimited === true;
+  const creditBalance =
+    typeof creditsObj?.balance === "string" && creditsObj.balance.trim().length > 0
+      ? creditsObj.balance.trim().slice(0, 32)
+      : typeof creditsObj?.balance === "number" && Number.isFinite(creditsObj.balance)
+        ? String(creditsObj.balance)
+        : null;
+
+  let todayTokens: number | null = null;
+  let lifetimeTokens: number | null = null;
+  if (rawUsageResult && typeof rawUsageResult === "object") {
+    const usageObj = rawUsageResult as {
+      summary?: { lifetimeTokens?: unknown };
+      dailyUsageBuckets?: Array<{ startDate?: unknown; tokens?: unknown }>;
+    };
+    if (
+      typeof usageObj.summary?.lifetimeTokens === "number" &&
+      Number.isFinite(usageObj.summary.lifetimeTokens) &&
+      usageObj.summary.lifetimeTokens >= 0
+    ) {
+      lifetimeTokens = Math.round(usageObj.summary.lifetimeTokens);
+    }
+    if (Array.isArray(usageObj.dailyUsageBuckets)) {
+      const localToday = formatLocalDateYmd(now);
+      const utcToday = now.toISOString().slice(0, 10);
+      const match =
+        usageObj.dailyUsageBuckets.find((b) => b?.startDate === localToday) ??
+        usageObj.dailyUsageBuckets.find((b) => b?.startDate === utcToday);
+      if (match && typeof match.tokens === "number" && Number.isFinite(match.tokens) && match.tokens >= 0) {
+        todayTokens = Math.round(match.tokens);
+      } else {
+        todayTokens = 0;
+      }
+    }
+  }
+
+  if (!primary && !secondary && !planType && todayTokens === null && lifetimeTokens === null) {
+    return null;
+  }
+
+  return {
+    fetchedAtUtc: now.toISOString(),
+    planType,
+    ordinaryUsageAllowed: rlWrapper?.ordinaryUsageAllowed !== false,
+    primary,
+    secondary,
+    hasCredits,
+    unlimitedCredits,
+    creditBalance,
+    todayTokens,
+    lifetimeTokens,
+  };
+}
+
+export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
+  invocation: CodexQuotaFetchInvocation
+): Promise<AccountQuotaSnapshot | null> => {
+  const childEnv: NodeJS.ProcessEnv = buildFilteredChildEnv("codex", {
+    CODEX_HOME: invocation.codexHomePath,
+  });
+  const isolatedDir = getIsolatedFallbackWorkingDir();
+  const fullArgs = [
+    ...invocation.prefixArgs,
+    "app-server",
+    "--stdio",
+    "-c",
+    'cli_auth_credentials_store="file"',
+  ];
+
+  return await new Promise<AccountQuotaSnapshot | null>((resolve) => {
+    let isSettled = false;
+    let pendingLine = "";
+    const decoder = new StringDecoder("utf8");
+    let accountResult: unknown = undefined;
+    let rateLimitsResult: unknown = undefined;
+    let usageResult: unknown = undefined;
+    let gotAccount = false;
+    let gotRateLimits = false;
+    let gotUsage = false;
+
+    const child = spawn(invocation.executablePath, fullArgs, {
+      cwd: isolatedDir,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: false,
+    });
+
+    activeRunnerChildren.add(child);
+
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (!line.startsWith("{")) return false;
+      try {
+        const msg = JSON.parse(line) as {
+          id?: number;
+          result?: unknown;
+          error?: unknown;
+        };
+        if (msg.id === 1) {
+          if (msg.error || !child.stdin || child.stdin.destroyed) {
+            finish(false);
+            return true;
+          }
+          try {
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`
+            );
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/read", params: {} })}\n`
+            );
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "account/rateLimits/read", params: {} })}\n`
+            );
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "account/usage/read", params: {} })}\n`
+            );
+          } catch {
+            finish(false);
+            return true;
+          }
+        } else if (msg.id === 2) {
+          gotAccount = true;
+          if (!msg.error) accountResult = msg.result;
+        } else if (msg.id === 3) {
+          gotRateLimits = true;
+          if (!msg.error) rateLimitsResult = msg.result;
+        } else if (msg.id === 4) {
+          gotUsage = true;
+          if (!msg.error) usageResult = msg.result;
+        }
+
+        if (gotAccount && gotRateLimits && gotUsage) {
+          finish(false);
+          return true;
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+      return false;
+    };
+
+    const finish = (forceKill: boolean): void => {
+      if (isSettled) return;
+      isSettled = true;
+      clearTimeout(timeoutHandle);
+      activeRunnerChildren.delete(child);
+
+      if (child.exitCode === null && child.signalCode === null) {
+        if (forceKill) {
+          terminateChildTree(child);
+        } else {
+          try {
+            child.stdin?.end();
+          } catch {
+            // Ignore stdin end errors
+          }
+          const graceTimer = setTimeout(() => {
+            terminateChildTree(child);
+          }, 400);
+          graceTimer.unref();
+          child.once("exit", () => {
+            clearTimeout(graceTimer);
+          });
+        }
+      }
+
+      resolve(
+        parseCodexQuotaPayload(accountResult, rateLimitsResult, usageResult, new Date())
+      );
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      finish(true);
+    }, invocation.timeoutMs);
+
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE if app-server exits early
+    });
+    child.stderr?.on("data", () => {
+      // Drain stderr to prevent pipe backpressure
+    });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      pendingLine += decoder.write(chunk);
+      if (pendingLine.length > MAX_CAPTURED_STREAM_CHARS) {
+        pendingLine = "";
+        return;
+      }
+
+      let newlineIdx = pendingLine.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = pendingLine.slice(0, newlineIdx);
+        pendingLine = pendingLine.slice(newlineIdx + 1);
+        if (processLine(line)) {
+          return;
+        }
+        newlineIdx = pendingLine.indexOf("\n");
+      }
+    });
+
+    child.on("error", () => {
+      finish(false);
+    });
+
+    child.on("close", () => {
+      const trailing = pendingLine + decoder.end();
+      pendingLine = "";
+      if (!isSettled && trailing.trim().length > 0) {
+        processLine(trailing);
+      }
+      finish(false);
+    });
+
+    try {
+      child.stdin?.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            clientInfo: { name: "chatgpt-codex-mcp-bridge", version: "2.2.0" },
+            capabilities: { experimentalApi: true },
+          },
+        })}\n`
+      );
+    } catch {
+      finish(false);
+    }
+  });
+};
 
 function appendCappedText(existing: string, incoming: string): string {
   const combined = existing + incoming;
@@ -125,12 +454,22 @@ export function applyCodexJsonlLine(
 }
 
 function terminateChildTree(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
   if (process.platform === "win32" && child.pid) {
     try {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         shell: false,
+      });
+      killer.on("error", () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore fallback kill error
+        }
       });
       killer.unref();
       return;
@@ -309,18 +648,154 @@ export class CodexRunner {
   private readonly executor: ProcessExecutorFn;
   private readonly customBinaryPath?: string;
   private readonly getExtraProtectedDirs: () => string[];
+  private readonly quotaFetcher: CodexQuotaFetcherFn;
   private readonly accountQueues = new Map<string, Promise<void>>();
+  private quotaGlobalEpoch = 0;
+  private readonly aliasQuotaEpoch = new Map<string, number>();
+  private readonly quotaCache = new Map<
+    string,
+    { mtimeMs: number; fetchedAtMs: number; quota: AccountQuotaSnapshot | null }
+  >();
+  private readonly inFlightQuota = new Map<
+    string,
+    {
+      promise: Promise<AccountQuotaSnapshot | null>;
+      mtimeMs: number;
+      generation: number;
+    }
+  >();
 
   public constructor(
     pool: AccountPoolManager,
     executor: ProcessExecutorFn = defaultProcessExecutor,
     customBinaryPath?: string,
-    getExtraProtectedDirs: () => string[] = () => []
+    getExtraProtectedDirs: () => string[] = () => [],
+    quotaFetcher: CodexQuotaFetcherFn = defaultCodexQuotaFetcher
   ) {
     this.pool = pool;
     this.executor = executor;
     this.customBinaryPath = customBinaryPath;
     this.getExtraProtectedDirs = getExtraProtectedDirs;
+    this.quotaFetcher = quotaFetcher;
+  }
+
+  private getQuotaGeneration(alias: string): number {
+    return this.quotaGlobalEpoch + (this.aliasQuotaEpoch.get(alias) ?? 0);
+  }
+
+  public invalidateQuotaCache(alias?: string): void {
+    if (alias) {
+      this.aliasQuotaEpoch.set(alias, (this.aliasQuotaEpoch.get(alias) ?? 0) + 1);
+      this.quotaCache.delete(alias);
+      this.inFlightQuota.delete(alias);
+    } else {
+      this.quotaGlobalEpoch += 1;
+      this.quotaCache.clear();
+      this.inFlightQuota.clear();
+    }
+  }
+
+  public async fetchAccountQuota(
+    account: AccountRecord,
+    forceRefresh = false
+  ): Promise<AccountQuotaSnapshot | null> {
+    if (
+      !account.isEnabled ||
+      account.isAuthExpired ||
+      !AccountPoolManager.hasAuthFileOnDisk(account.codexHomePath)
+    ) {
+      this.invalidateQuotaCache(account.alias);
+      return null;
+    }
+
+    let mtimeMs = 0;
+    try {
+      const authPath = path.join(account.codexHomePath, "auth.json");
+      mtimeMs = fs.statSync(authPath).mtimeMs;
+    } catch {
+      this.invalidateQuotaCache(account.alias);
+      return null;
+    }
+
+    if (forceRefresh) {
+      this.invalidateQuotaCache(account.alias);
+    }
+
+    const requestGeneration = this.getQuotaGeneration(account.alias);
+
+    const cached = this.quotaCache.get(account.alias);
+    if (!forceRefresh && cached && cached.mtimeMs === mtimeMs) {
+      const ttl = cached.quota ? QUOTA_CACHE_TTL_MS : QUOTA_ERROR_CACHE_TTL_MS;
+      if (Date.now() - cached.fetchedAtMs < ttl) {
+        return cached.quota;
+      }
+    }
+
+    const existingInFlight = this.inFlightQuota.get(account.alias);
+    if (
+      !forceRefresh &&
+      existingInFlight &&
+      existingInFlight.mtimeMs === mtimeMs &&
+      existingInFlight.generation === requestGeneration
+    ) {
+      return await existingInFlight.promise;
+    }
+
+    let execSpec: { executablePath: string; prefixArgs: string[] } | null = null;
+    if (this.customBinaryPath) {
+      execSpec = { executablePath: this.customBinaryPath, prefixArgs: [] };
+    } else {
+      const safe = resolveCodexBinarySafe();
+      if (safe.binary) {
+        execSpec = {
+          executablePath: safe.binary.executablePath,
+          prefixArgs: safe.binary.prefixArgs,
+        };
+      }
+    }
+    if (!execSpec) {
+      return null;
+    }
+
+    const fetchPromise = this.quotaFetcher({
+      executablePath: execSpec.executablePath,
+      prefixArgs: execSpec.prefixArgs,
+      codexHomePath: account.codexHomePath,
+      timeoutMs: 8000,
+    })
+      .then((quota) => {
+        if (this.getQuotaGeneration(account.alias) === requestGeneration) {
+          this.quotaCache.set(account.alias, {
+            mtimeMs,
+            fetchedAtMs: Date.now(),
+            quota,
+          });
+        }
+        return quota;
+      })
+      .catch(() => {
+        if (this.getQuotaGeneration(account.alias) === requestGeneration) {
+          this.quotaCache.set(account.alias, {
+            mtimeMs,
+            fetchedAtMs: Date.now(),
+            quota: null,
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        const current = this.inFlightQuota.get(account.alias);
+        if (current && current.promise === fetchPromise) {
+          this.inFlightQuota.delete(account.alias);
+        }
+      });
+
+    this.inFlightQuota.set(account.alias, {
+      promise: fetchPromise,
+      mtimeMs,
+      generation: requestGeneration,
+    });
+    return await fetchPromise;
   }
 
   private getExecutableSpec(): { executablePath: string; prefixArgs: string[] } {
@@ -645,6 +1120,7 @@ export class CodexRunner {
       const usage = outcome.tokenUsage ?? createZeroTokenUsage();
 
       if (outcome.exitCode === 0) {
+        this.invalidateQuotaCache(account.alias);
         this.pool.recordSuccess(account.alias, new Date(), {
           model: probeModel,
           reasoningEffort: "low",
@@ -665,6 +1141,9 @@ export class CodexRunner {
         outcome.exitCode,
         outcome.didTimeout
       );
+      if (failure.kind === "AUTH_EXPIRED" || failure.kind === "RATE_LIMIT") {
+        this.invalidateQuotaCache(account.alias);
+      }
       this.pool.recordFailure(
         account.alias,
         failure.kind,
@@ -754,6 +1233,7 @@ export class CodexRunner {
           });
 
           if (firstTry.isSuccess) {
+            this.invalidateQuotaCache(candidate.alias);
             this.pool.recordSuccess(candidate.alias, new Date(), {
               model: primaryModel,
               reasoningEffort: effectiveEffort,
@@ -798,6 +1278,7 @@ export class CodexRunner {
             );
 
             if (downgradeTry.isSuccess) {
+              this.invalidateQuotaCache(candidate.alias);
               this.pool.recordSuccess(candidate.alias, new Date(), {
                 model: TIER_FALLBACK_MODEL,
                 reasoningEffort: effectiveEffort,
@@ -817,6 +1298,12 @@ export class CodexRunner {
             finalClassification = downgradeTry.failure;
           }
 
+          if (
+            finalClassification.kind === "AUTH_EXPIRED" ||
+            finalClassification.kind === "RATE_LIMIT"
+          ) {
+            this.invalidateQuotaCache(candidate.alias);
+          }
           this.pool.recordFailure(
             candidate.alias,
             finalClassification.kind,

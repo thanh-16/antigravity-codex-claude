@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import type {
   AccountHealthEntry,
+  AccountQuotaSnapshot,
   ClaudeAccountHealthEntry,
   LoginLaunchResult,
   OpenAiCompatPreset,
@@ -12,6 +13,7 @@ import type {
   OpenAiCompatPublicProfile,
   PanelSnapshotPayload,
   ProviderKind,
+  RateLimitWindowSnapshot,
   ReasoningEffort,
   RoutingStrategy,
   TokenUsageMetrics,
@@ -73,6 +75,8 @@ interface UiState {
   renamingKey: string | null; // e.g. "codex:default" or "claude:acc-2"
   renameDraft: string;
   confirmKey: string | null; // 2-step inline delete confirmation
+  openDropdownId: string | null;
+  openDropdownHighlight: number;
   compatDraft: CompatFormDraft;
   canSendMessage: boolean;
   canOpenLinks: boolean;
@@ -91,6 +95,8 @@ const uiState: UiState = {
   renamingKey: null,
   renameDraft: "",
   confirmKey: null,
+  openDropdownId: null,
+  openDropdownHighlight: 0,
   compatDraft: {
     id: "deepseek",
     name: "DeepSeek",
@@ -128,7 +134,7 @@ function clearConfirm(): void {
   uiState.confirmKey = null;
 }
 
-const app = new App({ name: "codex-claude-ai-studio", version: "2.1.0" }, {});
+const app = new App({ name: "codex-claude-ai-studio", version: "2.2.0" }, {});
 
 function createIcon(paths: string[], size = 14): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -156,6 +162,8 @@ const ICONS = {
   plus: ["M12 5v14", "M5 12h14"],
   send: ["M22 2L11 13", "M22 2l-7 20-4-9-9-4 20-7z"],
   copy: ["M8 8h12v12H8z", "M4 16V4h12"],
+  chevronDown: ["M6 9l6 6 6-6"],
+  check: ["M20 6L9 17l-5-5"],
 };
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -170,9 +178,361 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 function fmtNum(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
   if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
   return String(v);
+}
+
+function quotaToneClass(remainingPercent: number): "ok" | "warn" | "err" {
+  if (remainingPercent <= 10) return "err";
+  if (remainingPercent <= 30) return "warn";
+  return "ok";
+}
+
+function formatPlanLabel(planType: string | null | undefined): string | null {
+  if (!planType) return null;
+  const lower = planType.trim().toLowerCase();
+  if (lower === "team") return "Team";
+  if (lower === "business") return "Business";
+  if (lower === "plus") return "Plus";
+  if (lower === "pro") return "Pro";
+  if (lower === "enterprise") return "Enterprise";
+  if (lower === "free") return "Free";
+  return planType.trim();
+}
+
+function formatWindowLabel(mins: number | null, fallback: string): string {
+  if (!mins || mins <= 0) return fallback;
+  if (mins >= 1440) {
+    const days = Math.round(mins / 1440);
+    return `${days} ngày`;
+  }
+  if (mins >= 60) {
+    const hours = Math.round(mins / 60);
+    return `${hours} giờ`;
+  }
+  return `${mins}p`;
+}
+
+function formatResetHint(resetsAtUtc: string | null): string | null {
+  if (!resetsAtUtc) return null;
+  const dt = new Date(resetsAtUtc);
+  if (Number.isNaN(dt.getTime())) return null;
+  const diffMs = dt.getTime() - Date.now();
+  if (diffMs <= 0) return "sắp làm mới";
+  if (diffMs < 24 * 3600 * 1000) {
+    return dt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+  }
+  return dt.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" });
+}
+
+interface DropdownOption {
+  value: string;
+  label: string;
+  subLabel?: string;
+}
+
+function focusElementById(id: string): void {
+  window.setTimeout(() => {
+    const target = document.getElementById(id);
+    if (target instanceof HTMLElement) {
+      target.focus();
+    }
+  }, 0);
+}
+
+function renderCustomDropdown(params: {
+  id: string;
+  labelId?: string;
+  options: DropdownOption[];
+  selectedValue: string;
+  disabled: boolean;
+  onSelect: (value: string) => void;
+}): HTMLElement {
+  const wrap = el("div", "dropdown");
+  const isOpen = uiState.openDropdownId === params.id && !params.disabled;
+  const selectedIndex = Math.max(
+    0,
+    params.options.findIndex((opt) => opt.value === params.selectedValue)
+  );
+  const current = params.options[selectedIndex] ?? {
+    value: params.selectedValue,
+    label: params.selectedValue,
+  };
+
+  const triggerId = `dd-trigger-${params.id}`;
+  const listboxId = `dd-list-${params.id}`;
+  const optionDomId = (idx: number): string => `dd-opt-${params.id}-${idx}`;
+
+  const clampIndex = (idx: number): number =>
+    Math.max(0, Math.min(Math.max(0, params.options.length - 1), idx));
+
+  const highlightedIndex = isOpen ? clampIndex(uiState.openDropdownHighlight) : selectedIndex;
+
+  const trigger = el("button", "dropdown-trigger");
+  trigger.id = triggerId;
+  trigger.type = "button";
+  trigger.disabled = params.disabled;
+  trigger.setAttribute("role", "combobox");
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", String(isOpen));
+  trigger.setAttribute("aria-controls", listboxId);
+  if (params.labelId) {
+    trigger.setAttribute("aria-labelledby", params.labelId);
+  }
+  if (isOpen && params.options.length > 0) {
+    trigger.setAttribute("aria-activedescendant", optionDomId(highlightedIndex));
+  }
+
+  const labelWrap = el("span", "dropdown-label");
+  labelWrap.appendChild(el("span", "dropdown-main", current.label));
+  if (current.subLabel && current.subLabel !== current.label) {
+    labelWrap.appendChild(el("span", "dropdown-sub mono", current.subLabel));
+  }
+  const chev = createIcon(ICONS.chevronDown, 13);
+  chev.classList.add("dropdown-chevron");
+  trigger.append(labelWrap, chev);
+
+  const optionButtons: HTMLButtonElement[] = [];
+
+  const setHighlightedInDom = (nextIdx: number): void => {
+    const clamped = clampIndex(nextIdx);
+    uiState.openDropdownHighlight = clamped;
+    for (let i = 0; i < optionButtons.length; i += 1) {
+      optionButtons[i]!.classList.toggle("highlighted", i === clamped);
+    }
+    const activeBtn = optionButtons[clamped];
+    if (activeBtn) {
+      trigger.setAttribute("aria-activedescendant", activeBtn.id);
+      activeBtn.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const commitOption = (idx: number): void => {
+    const chosen = params.options[clampIndex(idx)];
+    uiState.openDropdownId = null;
+    if (chosen && chosen.value !== params.selectedValue) {
+      params.onSelect(chosen.value);
+    } else {
+      renderApp();
+    }
+    focusElementById(triggerId);
+  };
+
+  trigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (isOpen) {
+      uiState.openDropdownId = null;
+    } else {
+      uiState.openDropdownId = params.id;
+      uiState.openDropdownHighlight = selectedIndex;
+    }
+    renderApp();
+    focusElementById(triggerId);
+  });
+
+  trigger.addEventListener("keydown", (e) => {
+    if (params.options.length === 0) return;
+
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!isOpen) {
+        uiState.openDropdownId = params.id;
+        uiState.openDropdownHighlight = selectedIndex;
+        renderApp();
+        focusElementById(triggerId);
+        return;
+      }
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      setHighlightedInDom(uiState.openDropdownHighlight + delta);
+    } else if (e.key === "Home" && isOpen) {
+      e.preventDefault();
+      setHighlightedInDom(0);
+    } else if (e.key === "End" && isOpen) {
+      e.preventDefault();
+      setHighlightedInDom(params.options.length - 1);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!isOpen) {
+        uiState.openDropdownId = params.id;
+        uiState.openDropdownHighlight = selectedIndex;
+        renderApp();
+        focusElementById(triggerId);
+      } else {
+        commitOption(uiState.openDropdownHighlight);
+      }
+    } else if (e.key === "Escape" && isOpen) {
+      e.preventDefault();
+      uiState.openDropdownId = null;
+      renderApp();
+      focusElementById(triggerId);
+    }
+  });
+
+  wrap.appendChild(trigger);
+
+  if (isOpen) {
+    const menu = el("div", "dropdown-menu");
+    menu.id = listboxId;
+    menu.setAttribute("role", "listbox");
+    if (params.labelId) {
+      menu.setAttribute("aria-labelledby", params.labelId);
+    }
+    // Keep scrollbar dragging and padding clicks inside the menu from closing it
+    menu.addEventListener("click", (e) => {
+      e.stopPropagation();
+    });
+
+    for (let i = 0; i < params.options.length; i += 1) {
+      const opt = params.options[i]!;
+      const selected = opt.value === params.selectedValue;
+      const isHighlighted = i === highlightedIndex;
+      const classes = ["dropdown-item"];
+      if (selected) classes.push("selected");
+      if (isHighlighted) classes.push("highlighted");
+
+      const item = el("button", classes.join(" "));
+      item.id = optionDomId(i);
+      item.type = "button";
+      item.tabIndex = -1;
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", String(selected));
+
+      const txt = el("span", "dropdown-item-text");
+      txt.appendChild(el("span", "dropdown-main", opt.label));
+      if (opt.subLabel && opt.subLabel !== opt.label) {
+        txt.appendChild(el("span", "dropdown-sub mono", opt.subLabel));
+      }
+      item.appendChild(txt);
+
+      if (selected) {
+        const chk = createIcon(ICONS.check, 13);
+        chk.classList.add("dropdown-check");
+        item.appendChild(chk);
+      }
+
+      item.addEventListener("mouseenter", () => {
+        setHighlightedInDom(i);
+      });
+      item.addEventListener("click", (e) => {
+        e.stopPropagation();
+        commitOption(i);
+      });
+      optionButtons.push(item);
+      menu.appendChild(item);
+    }
+    wrap.appendChild(menu);
+  }
+
+  return wrap;
+}
+
+function renderQuotaWindowBlock(
+  win: RateLimitWindowSnapshot,
+  fallbackLabel: string
+): HTMLElement {
+  const tone = quotaToneClass(win.remainingPercent);
+  const block = el("div", "quota-win num");
+
+  const top = el("div", "quota-win-top");
+  const title = formatWindowLabel(win.windowDurationMins, fallbackLabel);
+  const reset = formatResetHint(win.resetsAtUtc);
+  top.append(
+    el("span", "muted", reset ? `${title} · ${reset}` : title),
+    el("span", `quota-pct ${tone}`, `còn ${win.remainingPercent}%`)
+  );
+
+  const track = el("div", "quota-track");
+  const fill = el("div", `quota-fill ${tone}`);
+  fill.style.width = `${win.remainingPercent}%`;
+  track.appendChild(fill);
+
+  block.append(top, track);
+  return block;
+}
+
+function renderOverviewQuotaStrip(
+  displayName: string,
+  quota: AccountQuotaSnapshot
+): HTMLElement | null {
+  const hasToday = typeof quota.todayTokens === "number" && quota.todayTokens > 0;
+  const hasCredits = quota.hasCredits && Boolean(quota.creditBalance);
+  if (!quota.primary && !quota.secondary && !hasToday && !hasCredits) {
+    return null;
+  }
+
+  const strip = el("div", "quota-strip");
+  const head = el("div", "quota-head");
+  const left = el("div", "quota-head-left");
+  left.appendChild(el("span", "label", `Hạn mức · ${displayName}`));
+
+  const plan = formatPlanLabel(quota.planType);
+  if (plan) {
+    left.appendChild(el("span", "badge", plan));
+  }
+  if (!quota.ordinaryUsageAllowed) {
+    left.appendChild(el("span", "badge err", "Chạm trần"));
+  }
+  head.appendChild(left);
+
+  const rightParts: string[] = [];
+  if (hasToday && quota.todayTokens !== null) {
+    rightParts.push(`Hôm nay ${fmtNum(quota.todayTokens)}`);
+  }
+  if (hasCredits && quota.creditBalance) {
+    rightParts.push(`Credit ${quota.creditBalance}`);
+  }
+  if (rightParts.length > 0) {
+    head.appendChild(el("span", "muted num", rightParts.join(" · ")));
+  }
+  strip.appendChild(head);
+
+  if (quota.primary || quota.secondary) {
+    const grid = el("div", "quota-grid");
+    if (quota.primary) {
+      grid.appendChild(renderQuotaWindowBlock(quota.primary, "5 giờ"));
+    }
+    if (quota.secondary) {
+      grid.appendChild(renderQuotaWindowBlock(quota.secondary, "7 ngày"));
+    }
+    strip.appendChild(grid);
+  }
+
+  return strip;
+}
+
+function renderAccountQuotaLine(quota: AccountQuotaSnapshot): HTMLElement | null {
+  const wrap = el("div", "acc-quota num");
+
+  const addMini = (win: RateLimitWindowSnapshot, fallback: string): void => {
+    const tone = quotaToneClass(win.remainingPercent);
+    const item = el("span", "acc-quota-item");
+    const mini = el("span", "acc-quota-mini");
+    const fill = el("div", `quota-fill ${tone}`);
+    fill.style.width = `${win.remainingPercent}%`;
+    mini.appendChild(fill);
+
+    const lbl = formatWindowLabel(win.windowDurationMins, fallback);
+    const reset = formatResetHint(win.resetsAtUtc);
+    const txt = el(
+      "span",
+      undefined,
+      `${lbl}: còn ${win.remainingPercent}%${reset ? ` (${reset})` : ""}`
+    );
+    item.append(mini, txt);
+    wrap.appendChild(item);
+  };
+
+  if (quota.primary) addMini(quota.primary, "5 giờ");
+  if (quota.secondary) addMini(quota.secondary, "7 ngày");
+  if (typeof quota.todayTokens === "number" && quota.todayTokens > 0) {
+    wrap.appendChild(el("span", "muted", `Hôm nay ${fmtNum(quota.todayTokens)} tok`));
+  }
+  if (quota.hasCredits && quota.creditBalance) {
+    wrap.appendChild(el("span", "muted", `Credit ${quota.creditBalance}`));
+  }
+  return wrap.childElementCount > 0 ? wrap : null;
 }
 
 function cachePct(u: TokenUsageMetrics): number {
@@ -291,6 +651,7 @@ async function runAction(
   successText?: string
 ): Promise<boolean> {
   clearConfirm();
+  uiState.openDropdownId = null;
   uiState.isBusy = true;
   renderApp();
   try {
@@ -375,6 +736,7 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
       uiState.editingProfileId = null;
       uiState.renamingKey = null;
       uiState.pendingLogin = null;
+      uiState.openDropdownId = null;
       clearConfirm();
       void runAction("provider_manage", {
         action: "set_active_provider",
@@ -399,12 +761,12 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
     "button",
     uiState.isBusy ? "btn btn-icon spinning" : "btn btn-icon"
   );
-  refreshBtn.title = "Làm mới";
+  refreshBtn.title = "Làm mới hạn mức và trạng thái";
   refreshBtn.setAttribute("aria-label", "Làm mới");
   refreshBtn.disabled = uiState.isBusy;
   refreshBtn.appendChild(createIcon(ICONS.refresh, 14));
   refreshBtn.addEventListener("click", () => {
-    void runAction("codex_accounts_status", { verify_live: false });
+    void runAction("codex_accounts_status", { verify_live: false, refresh_quota: true });
   });
 
   actions.append(probeBtn, refreshBtn);
@@ -427,8 +789,25 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
       const displayName = getAccountDisplayName(acc.alias, acc.label);
       const chip = el("button", acc.isActivePrimary ? "chip active" : "chip");
       chip.disabled = uiState.isBusy;
-      chip.title = `${displayName} (${acc.alias})`;
+      const planText = formatPlanLabel(acc.quota?.planType);
+      const titleParts = [`${displayName} (${acc.alias})`];
+      if (planText) titleParts.push(planText);
+      if (acc.quota?.primary) {
+        const pLbl = formatWindowLabel(acc.quota.primary.windowDurationMins, "5 giờ");
+        titleParts.push(`${pLbl}: còn ${acc.quota.primary.remainingPercent}%`);
+      }
+      if (acc.quota?.secondary) {
+        const sLbl = formatWindowLabel(acc.quota.secondary.windowDurationMins, "7 ngày");
+        titleParts.push(`${sLbl}: còn ${acc.quota.secondary.remainingPercent}%`);
+      }
+      chip.title = titleParts.join(" · ");
       chip.append(el("span", tone.dot), el("span", "chip-text", displayName));
+      if (acc.quota?.primary) {
+        const qTone = quotaToneClass(acc.quota.primary.remainingPercent);
+        chip.appendChild(
+          el("span", `chip-quota num ${qTone}`, `${acc.quota.primary.remainingPercent}%`)
+        );
+      }
       chip.addEventListener("click", () => {
         if (acc.isActivePrimary) {
           uiState.activeTab = "accounts";
@@ -536,6 +915,21 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
   metrics.append(mIn, mOut, mCalls);
   card.appendChild(metrics);
 
+  if (uiState.viewProvider === "codex") {
+    const activeAcc =
+      snapshot.accounts.find((a) => a.isActivePrimary) ?? snapshot.accounts[0];
+    if (activeAcc?.quota) {
+      const qStrip = renderOverviewQuotaStrip(
+        getAccountDisplayName(activeAcc.alias, activeAcc.label),
+        activeAcc.quota
+      );
+      if (qStrip) {
+        card.appendChild(qStrip);
+        return card;
+      }
+    }
+  }
+
   const bar = el("div", "cache-bar");
   const fill = el("div", "cache-bar-fill");
   fill.style.width = `${pct}%`;
@@ -572,6 +966,7 @@ function renderTabs(snapshot: PanelSnapshotPayload): HTMLElement {
     }
     btn.addEventListener("click", () => {
       uiState.activeTab = t.id;
+      uiState.openDropdownId = null;
       clearConfirm();
       renderApp();
     });
@@ -620,30 +1015,36 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     }
 
     const mField = el("div", "row-field");
-    mField.appendChild(el("label", "label", "Model"));
-    const sel = el("select", "select");
-    sel.disabled = uiState.isBusy;
-    for (const m of snapshot.availableModels) {
-      const opt = document.createElement("option");
-      opt.value = m.slug;
-      opt.textContent = m.displayName;
-      sel.appendChild(opt);
-    }
-    if (!snapshot.availableModels.some((m) => m.slug === snapshot.defaultModel)) {
-      const opt = document.createElement("option");
-      opt.value = snapshot.defaultModel;
-      opt.textContent = snapshot.defaultModel;
-      sel.appendChild(opt);
-    }
-    sel.value = snapshot.defaultModel;
-    sel.addEventListener("change", () => {
-      void runAction("codex_account_manage", {
-        action: "set_default_model",
-        model: sel.value,
-        reasoning_effort: snapshot.defaultReasoningEffort,
+    const mLbl = el("span", "label", "Model");
+    mLbl.id = "lbl-codex-model";
+    mField.appendChild(mLbl);
+    const codexOptions: DropdownOption[] = snapshot.availableModels.map((m) => ({
+      value: m.slug,
+      label: m.displayName,
+      subLabel: m.slug,
+    }));
+    if (!codexOptions.some((opt) => opt.value === snapshot.defaultModel)) {
+      codexOptions.unshift({
+        value: snapshot.defaultModel,
+        label: snapshot.defaultModel,
       });
-    });
-    mField.appendChild(sel);
+    }
+    mField.appendChild(
+      renderCustomDropdown({
+        id: "codex-model",
+        labelId: "lbl-codex-model",
+        options: codexOptions,
+        selectedValue: snapshot.defaultModel,
+        disabled: uiState.isBusy,
+        onSelect: (modelSlug) => {
+          void runAction("codex_account_manage", {
+            action: "set_default_model",
+            model: modelSlug,
+            reasoning_effort: snapshot.defaultReasoningEffort,
+          });
+        },
+      })
+    );
 
     const favs = snapshot.availableModels.filter((m) => CODEX_FAVORITES.includes(m.slug));
     if (favs.length > 0) {
@@ -745,23 +1146,32 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     }
 
     const mField = el("div", "row-field");
-    mField.appendChild(el("label", "label", "Model"));
-    const sel = el("select", "select");
-    sel.disabled = uiState.isBusy;
-    for (const m of claude.availableModels) {
-      const opt = document.createElement("option");
-      opt.value = m.slug;
-      opt.textContent = m.displayName;
-      sel.appendChild(opt);
+    const mLbl = el("span", "label", "Model");
+    mLbl.id = "lbl-claude-model";
+    mField.appendChild(mLbl);
+    const claudeOptions: DropdownOption[] = claude.availableModels.map((m) => ({
+      value: m.slug,
+      label: m.displayName,
+      subLabel: m.slug,
+    }));
+    if (!claudeOptions.some((opt) => opt.value === claude.defaultModel)) {
+      claudeOptions.unshift({ value: claude.defaultModel, label: claude.defaultModel });
     }
-    sel.value = claude.defaultModel;
-    sel.addEventListener("change", () => {
-      void runAction("claude_account_manage", {
-        action: "set_default_model",
-        model: sel.value,
-      });
-    });
-    mField.appendChild(sel);
+    mField.appendChild(
+      renderCustomDropdown({
+        id: "claude-model",
+        labelId: "lbl-claude-model",
+        options: claudeOptions,
+        selectedValue: claude.defaultModel,
+        disabled: uiState.isBusy,
+        onSelect: (modelSlug) => {
+          void runAction("claude_account_manage", {
+            action: "set_default_model",
+            model: modelSlug,
+          });
+        },
+      })
+    );
 
     const qr = el("div", "quick-row");
     for (const fav of claude.availableModels.filter((m) => CLAUDE_FAVORITES.includes(m.slug))) {
@@ -841,22 +1251,30 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
 
   const pField = el("div", "row-field");
   const pHead = el("div", "row-head");
-  pHead.append(el("label", "label", "Kết nối"), el("span", "muted mono", active.baseUrl));
+  const pLbl = el("span", "label", "Kết nối");
+  pLbl.id = "lbl-compat-profile";
+  pHead.append(pLbl, el("span", "muted mono", active.baseUrl));
   pField.appendChild(pHead);
 
-  const pSel = el("select", "select");
-  pSel.disabled = uiState.isBusy;
-  for (const p of compat.profiles) {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = `${p.name} · ${p.defaultModel}`;
-    pSel.appendChild(opt);
-  }
-  pSel.value = active.id;
-  pSel.addEventListener("change", () => {
-    void runAction("provider_manage", { action: "set_active_profile", profile_id: pSel.value });
-  });
-  pField.appendChild(pSel);
+  pField.appendChild(
+    renderCustomDropdown({
+      id: "compat-profile",
+      labelId: "lbl-compat-profile",
+      options: compat.profiles.map((p) => ({
+        value: p.id,
+        label: p.name,
+        subLabel: p.defaultModel,
+      })),
+      selectedValue: active.id,
+      disabled: uiState.isBusy,
+      onSelect: (profileId) => {
+        void runAction("provider_manage", {
+          action: "set_active_profile",
+          profile_id: profileId,
+        });
+      },
+    })
+  );
   box.appendChild(pField);
 
   const mField = el("div", "row-field");
@@ -956,7 +1374,7 @@ function renderLoginCallout(container: HTMLElement): void {
   const doneBtn = el("button", "btn btn-ghost", "Xong");
   doneBtn.addEventListener("click", () => {
     uiState.pendingLogin = null;
-    void runAction("codex_accounts_status", { verify_live: false });
+    void runAction("codex_accounts_status", { verify_live: false, refresh_quota: true });
   });
   btns.appendChild(doneBtn);
   callout.appendChild(btns);
@@ -1027,6 +1445,10 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       if (displayName.toLowerCase() !== acc.alias.toLowerCase()) {
         titleLine.appendChild(el("span", "muted mono", acc.alias));
       }
+      const planLabel = formatPlanLabel(acc.quota?.planType);
+      if (planLabel) {
+        titleLine.appendChild(el("span", "badge", planLabel));
+      }
       if (acc.isActivePrimary) {
         titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
       } else if (!acc.hasAuthFile || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
@@ -1041,6 +1463,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       if (acc.liveProbeDetail) detailParts.push(acc.liveProbeDetail);
       else if (acc.lastErrorSummary) detailParts.push(acc.lastErrorSummary);
       left.appendChild(el("span", "list-sub num", detailParts.join(" · ")));
+
+      if (acc.quota) {
+        const qLine = renderAccountQuotaLine(acc.quota);
+        if (qLine) left.appendChild(qLine);
+      }
       row.appendChild(left);
 
       const actions = el("div", "list-actions");
@@ -1723,6 +2150,22 @@ app.ontoolresult = (result) => {
     renderApp();
   }
 };
+
+document.addEventListener("click", () => {
+  if (uiState.openDropdownId !== null) {
+    uiState.openDropdownId = null;
+    renderApp();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && uiState.openDropdownId !== null) {
+    const closingId = uiState.openDropdownId;
+    uiState.openDropdownId = null;
+    renderApp();
+    focusElementById(`dd-trigger-${closingId}`);
+  }
+});
 
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);

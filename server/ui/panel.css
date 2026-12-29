@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
   /* Quiet Graphite neutral surface tokens */
   --bg-page: var(--color-background-primary, #111113);
   --bg-surface: var(--color-background-secondary, #18181b);
@@ -10,6 +10,7 @@
   --text-muted: var(--color-text-tertiary, #6e6e77);
   --border-subtle: var(--color-border-primary, rgba(255, 255, 255, 0.07));
   --border-hover: var(--color-border-secondary, rgba(255, 255, 255, 0.14));
+  --menu-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   /* Single semantic emerald accent */
   --accent: #10a37f;
   --accent-text: #34d399;
@@ -28,8 +29,26 @@
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-page: var(--color-background-primary, #fafafa);
+  --bg-surface: var(--color-background-secondary, #ffffff);
+  --bg-raised: var(--color-background-tertiary, #f4f4f5);
+  --bg-hover: rgba(0, 0, 0, 0.04);
+  --text-primary: var(--color-text-primary, #18181b);
+  --text-secondary: var(--color-text-secondary, #52525b);
+  --text-muted: var(--color-text-tertiary, #71717a);
+  --border-subtle: var(--color-border-primary, rgba(0, 0, 0, 0.08));
+  --border-hover: var(--color-border-secondary, rgba(0, 0, 0, 0.16));
+  --menu-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+  --accent-text: #047857;
+  --warn-text: #b45309;
+  --err-text: #dc2626;
+}
+
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
     --bg-page: var(--color-background-primary, #fafafa);
     --bg-surface: var(--color-background-secondary, #ffffff);
     --bg-raised: var(--color-background-tertiary, #f4f4f5);
@@ -39,7 +58,8 @@
     --text-muted: var(--color-text-tertiary, #71717a);
     --border-subtle: var(--color-border-primary, rgba(0, 0, 0, 0.08));
     --border-hover: var(--color-border-secondary, rgba(0, 0, 0, 0.16));
-    --accent-text: #0d8a6a;
+    --menu-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+    --accent-text: #047857;
     --warn-text: #b45309;
     --err-text: #dc2626;
   }
@@ -323,7 +343,7 @@ input:focus-visible {
 
 .chip {
   height: 26px;
-  max-width: 152px;
+  max-width: 196px;
   padding: 0 8px;
   border-radius: var(--r-ctrl);
   border: 1px solid transparent;
@@ -337,6 +357,25 @@ input:focus-visible {
   flex-shrink: 0;
   transition: background-color 140ms var(--ease), color 140ms var(--ease),
     border-color 140ms var(--ease);
+}
+
+.chip-quota {
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.chip-quota.ok {
+  color: var(--accent-text);
+}
+
+.chip-quota.warn {
+  color: var(--warn-text);
+}
+
+.chip-quota.err {
+  color: var(--err-text);
 }
 
 .chip-text {
@@ -415,6 +454,135 @@ input:focus-visible {
   height: 100%;
   background: var(--accent);
   transition: width 220ms var(--ease);
+}
+
+/* Codex Account Quota Strip */
+.quota-strip {
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.quota-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.quota-head-left .label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 400px) {
+  .quota-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.quota-win {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.quota-win-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.quota-pct {
+  font-weight: 600;
+}
+
+.quota-pct.ok {
+  color: var(--accent-text);
+}
+
+.quota-pct.warn {
+  color: var(--warn-text);
+}
+
+.quota-pct.err {
+  color: var(--err-text);
+}
+
+.quota-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 220ms var(--ease);
+}
+
+.quota-fill.ok {
+  background: var(--accent);
+}
+
+.quota-fill.warn {
+  background: var(--warn-text);
+}
+
+.quota-fill.err {
+  background: var(--err-text);
+}
+
+.acc-quota {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-left: 14px;
+  margin-top: 2px;
+}
+
+.acc-quota-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.acc-quota-mini {
+  width: 36px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bg-raised);
+  overflow: hidden;
+  flex-shrink: 0;
 }
 
 /* Minimal Underline Navigation Tabs */
@@ -528,9 +696,146 @@ input:focus-visible {
   cursor: pointer;
 }
 
+.select option,
+.select optgroup {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
 .select:hover:not(:disabled),
 .input:hover:not(:disabled) {
   border-color: var(--border-hover);
+}
+
+/* Custom Dark/Light-Safe Combobox Dropdown (immune to Windows WebView white-select bug) */
+.dropdown {
+  position: relative;
+  width: 100%;
+}
+
+.dropdown-trigger {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-page);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.dropdown-trigger:hover:not(:disabled) {
+  border-color: var(--border-hover);
+}
+
+.dropdown-trigger[aria-expanded="true"] {
+  border-color: var(--accent-ring);
+}
+
+.dropdown-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.dropdown-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dropdown-main {
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dropdown-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dropdown-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 140ms var(--ease);
+}
+
+.dropdown-trigger[aria-expanded="true"] .dropdown-chevron {
+  transform: rotate(180deg);
+}
+
+.dropdown-menu {
+  margin-top: 4px;
+  max-height: 216px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--border-hover);
+  background: var(--bg-surface);
+  box-shadow: var(--menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dropdown-item {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 100ms var(--ease);
+}
+
+.dropdown-item:hover,
+.dropdown-item.highlighted,
+.dropdown-item:focus-visible {
+  background: var(--bg-raised);
+  outline: none;
+}
+
+.dropdown-item.selected {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.dropdown-item-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.dropdown-item.selected .dropdown-sub {
+  color: var(--accent-text);
+  opacity: 0.8;
+}
+
+.dropdown-check {
+  flex-shrink: 0;
+  color: var(--accent-text);
 }
 
 .quick-row {
