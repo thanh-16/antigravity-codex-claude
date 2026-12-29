@@ -28,21 +28,21 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   ultra: "Ultra",
 };
 
-const STRATEGY_ITEMS: Array<{ key: RoutingStrategy; label: string; hint: string }> = [
+const STRATEGY_ITEMS: Array<{ key: RoutingStrategy; label: string; tip: string }> = [
   {
     key: "auto-failover",
     label: "Dự phòng",
-    hint: "Chạm hạn mức 429 hoặc 401 ở acc hiện tại sẽ tự chuyển sang acc kế tiếp trong cùng lượt hỏi.",
+    tip: "Hết hạn mức 429 hoặc lỗi 401 sẽ tự chuyển sang tài khoản kế tiếp.",
   },
   {
     key: "round-robin",
     label: "Xoay vòng",
-    hint: "Chia đều lần lượt từng lượt hỏi qua tất cả các tài khoản đã bật.",
+    tip: "Chia đều lần lượt các lượt hỏi qua các tài khoản sẵn sàng.",
   },
   {
     key: "pinned",
     label: "Cố định",
-    hint: "Chỉ dùng đúng tài khoản đang chọn trên thanh đỉnh, không tự nhảy sang acc khác.",
+    tip: "Chỉ dùng đúng tài khoản đang chọn.",
   },
 ];
 
@@ -95,7 +95,7 @@ const uiState: UiState = {
 
 const app = new App({ name: "codex-claude-ai-studio", version: "2.0.0" }, {});
 
-function createSvgIcon(paths: string[], size = 14): SVGSVGElement {
+function createIcon(paths: string[], size = 14): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("width", String(size));
@@ -108,164 +108,103 @@ function createSvgIcon(paths: string[], size = 14): SVGSVGElement {
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
   for (const d of paths) {
-    const pathEl = document.createElementNS(ns, "path");
-    pathEl.setAttribute("d", d);
-    svg.appendChild(pathEl);
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
   }
   return svg;
 }
 
-const ICON_PATHS = {
-  bridge: [
-    "M8 6a4 4 0 1 0 0 8",
-    "M16 10a4 4 0 1 1 0 8",
-    "M8 10h8",
-    "M8 14h8",
-  ],
-  refresh: [
-    "M21 12a9 9 0 1 1-2.64-6.36",
-    "M21 3v6h-6",
-  ],
+const ICONS = {
+  refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
   pulse: ["M3 12h4l3-7 4 14 3-7h4"],
   plus: ["M12 5v14", "M5 12h14"],
   send: ["M22 2L11 13", "M22 2l-7 20-4-9-9-4 20-7z"],
   copy: ["M8 8h12v12H8z", "M4 16V4h12"],
 };
 
-function createEl<K extends keyof HTMLElementTagNameMap>(
+function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
-  textContent?: string
+  text?: string
 ): HTMLElementTagNameMap[K] {
-  const el = document.createElement(tag);
-  if (className) {
-    el.className = className;
-  }
-  if (textContent !== undefined) {
-    el.textContent = textContent;
-  }
-  return el;
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-function formatCompactNum(value: number): string {
-  if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(2)}M`;
-  }
-  if (value >= 1_000) {
-    return `${(value / 1_000).toFixed(1)}K`;
-  }
-  return String(value);
+function fmtNum(v: number): string {
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+  return String(v);
 }
 
-function calcCacheRate(usage: TokenUsageMetrics): number {
-  if (usage.inputTokens <= 0) {
-    return 0;
-  }
-  return Math.min(100, Math.round((usage.cachedInputTokens / usage.inputTokens) * 100));
+function cachePct(u: TokenUsageMetrics): number {
+  if (u.inputTokens <= 0) return 0;
+  return Math.min(100, Math.round((u.cachedInputTokens / u.inputTokens) * 100));
 }
 
-function formatClock(isoUtc: string): string {
-  const parsed = new Date(isoUtc);
-  if (Number.isNaN(parsed.getTime())) {
-    return "--:--";
-  }
-  return parsed.toLocaleTimeString("vi-VN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function fmtClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 }
 
-function getCodexAccountTone(acc: AccountHealthEntry): {
-  dotClass: string;
-  tagClass: string;
-  label: string;
-} {
-  if (!acc.isEnabled) return { dotClass: "status-dot", tagClass: "tag", label: "Tạm tắt" };
-  if (!acc.hasAuthFile) return { dotClass: "status-dot warn", tagClass: "tag warn", label: "Chưa login" };
+function codexTone(acc: AccountHealthEntry): { dot: string; badge: string; label: string } {
+  if (!acc.isEnabled) return { dot: "dot", badge: "badge", label: "Đã tắt" };
+  if (!acc.hasAuthFile) return { dot: "dot warn", badge: "badge warn", label: "Chưa đăng nhập" };
   if (acc.isAuthExpired || acc.liveProbeStatus === "AUTH_EXPIRED") {
-    return { dotClass: "status-dot err", tagClass: "tag err", label: "Hết hạn 401" };
+    return { dot: "dot err", badge: "badge err", label: "Hết hạn" };
   }
   if (acc.isInCooldown || acc.liveProbeStatus === "RATE_LIMIT") {
-    return { dotClass: "status-dot warn", tagClass: "tag warn", label: "Hết lượt 429" };
+    return { dot: "dot warn", badge: "badge warn", label: "Hết lượt" };
   }
-  return { dotClass: "status-dot ok", tagClass: "tag ok", label: "Sẵn sàng" };
+  return { dot: "dot ok", badge: "badge ok", label: "Sẵn sàng" };
 }
 
-function getClaudeAccountTone(acc: ClaudeAccountHealthEntry): {
-  dotClass: string;
-  tagClass: string;
-  label: string;
-} {
-  if (!acc.isEnabled) return { dotClass: "status-dot", tagClass: "tag", label: "Tạm tắt" };
-  if (!acc.hasAuthState) return { dotClass: "status-dot warn", tagClass: "tag warn", label: "Chưa login" };
+function claudeTone(acc: ClaudeAccountHealthEntry): { dot: string; badge: string; label: string } {
+  if (!acc.isEnabled) return { dot: "dot", badge: "badge", label: "Đã tắt" };
+  if (!acc.hasAuthState) return { dot: "dot warn", badge: "badge warn", label: "Chưa đăng nhập" };
   if (acc.isAuthExpired || acc.liveProbeStatus === "AUTH_EXPIRED") {
-    return { dotClass: "status-dot err", tagClass: "tag err", label: "Hết hạn 401" };
+    return { dot: "dot err", badge: "badge err", label: "Hết hạn" };
   }
   if (acc.isInCooldown || acc.liveProbeStatus === "RATE_LIMIT") {
-    return { dotClass: "status-dot warn", tagClass: "tag warn", label: "Hết lượt 429" };
+    return { dot: "dot warn", badge: "badge warn", label: "Hết lượt" };
   }
-  return {
-    dotClass: "status-dot ok",
-    tagClass: "tag ok",
-    label: acc.usesEnvApiKey ? "API Key" : "Sẵn sàng",
-  };
+  return { dot: "dot ok", badge: "badge ok", label: acc.usesEnvApiKey ? "API Key" : "Sẵn sàng" };
 }
 
-function getCompatProfileTone(p: OpenAiCompatPublicProfile): {
-  dotClass: string;
-  tagClass: string;
-  label: string;
-} {
-  if (!p.isEnabled) return { dotClass: "status-dot", tagClass: "tag", label: "Tạm tắt" };
-  if (p.liveProbeStatus === "AUTH_EXPIRED") {
-    return { dotClass: "status-dot err", tagClass: "tag err", label: "Sai Key" };
-  }
-  if (p.liveProbeStatus === "RATE_LIMIT") {
-    return { dotClass: "status-dot warn", tagClass: "tag warn", label: "429" };
-  }
-  if (p.liveProbeStatus === "ERROR") {
-    return { dotClass: "status-dot err", tagClass: "tag err", label: "Lỗi mạng" };
-  }
+function compatTone(p: OpenAiCompatPublicProfile): { dot: string; badge: string; label: string } {
+  if (!p.isEnabled) return { dot: "dot", badge: "badge", label: "Đã tắt" };
+  if (p.liveProbeStatus === "AUTH_EXPIRED") return { dot: "dot err", badge: "badge err", label: "Sai key" };
+  if (p.liveProbeStatus === "RATE_LIMIT") return { dot: "dot warn", badge: "badge warn", label: "429" };
+  if (p.liveProbeStatus === "ERROR") return { dot: "dot err", badge: "badge err", label: "Lỗi kết nối" };
   const isLocal = p.preset === "ollama" || p.preset === "lmstudio";
-  if (!isLocal && !p.hasApiKey) {
-    return { dotClass: "status-dot warn", tagClass: "tag warn", label: "Thiếu Key" };
-  }
-  return {
-    dotClass: "status-dot ok",
-    tagClass: "tag ok",
-    label: isLocal ? "Local" : "Sẵn sàng",
-  };
+  if (!isLocal && !p.hasApiKey) return { dot: "dot warn", badge: "badge warn", label: "Thiếu key" };
+  return { dot: "dot ok", badge: "badge ok", label: isLocal ? "Local" : "Sẵn sàng" };
 }
 
-function suggestNextAlias(existingAliases: string[], prefix: string): string {
-  const set = new Set(existingAliases);
+function nextAlias(existing: string[], prefix: string): string {
+  const set = new Set(existing);
   for (let i = 2; i <= 20; i += 1) {
-    const candidate = `${prefix}-${i}`;
-    if (!set.has(candidate)) {
-      return candidate;
-    }
+    const cand = `${prefix}-${i}`;
+    if (!set.has(cand)) return cand;
   }
-  return `${prefix}-${existingAliases.length + 1}`;
+  return `${prefix}-${existing.length + 1}`;
 }
 
 function extractSnapshot(result: unknown): PanelSnapshotPayload | null {
-  if (!result || typeof result !== "object") {
-    return null;
-  }
+  if (!result || typeof result !== "object") return null;
   const obj = result as {
     structuredContent?: unknown;
     content?: Array<{ type?: string; text?: string }>;
   };
-
   const direct = obj.structuredContent as
     | (PanelSnapshotPayload & { snapshot?: PanelSnapshotPayload })
     | undefined;
-  if (direct && Array.isArray(direct.accounts)) {
-    return direct;
-  }
-  if (direct?.snapshot && Array.isArray(direct.snapshot.accounts)) {
-    return direct.snapshot;
-  }
+  if (direct && Array.isArray(direct.accounts)) return direct;
+  if (direct?.snapshot && Array.isArray(direct.snapshot.accounts)) return direct.snapshot;
 
   const firstText = obj.content?.find((item) => item.type === "text")?.text;
   if (firstText) {
@@ -273,12 +212,8 @@ function extractSnapshot(result: unknown): PanelSnapshotPayload | null {
       const parsed = JSON.parse(firstText) as PanelSnapshotPayload & {
         snapshot?: PanelSnapshotPayload;
       };
-      if (Array.isArray(parsed.accounts)) {
-        return parsed;
-      }
-      if (parsed.snapshot && Array.isArray(parsed.snapshot.accounts)) {
-        return parsed.snapshot;
-      }
+      if (Array.isArray(parsed.accounts)) return parsed;
+      if (parsed.snapshot && Array.isArray(parsed.snapshot.accounts)) return parsed.snapshot;
     } catch {
       return null;
     }
@@ -294,10 +229,7 @@ async function runAction(
   uiState.isBusy = true;
   renderApp();
   try {
-    const response = await app.callServerTool({
-      name: toolName,
-      arguments: args,
-    });
+    const response = await app.callServerTool({ name: toolName, arguments: args });
     if (response.isError) {
       const errText =
         (response.content as Array<{ type?: string; text?: string }>)?.[0]?.text ??
@@ -309,9 +241,7 @@ async function runAction(
     const fresh = extractSnapshot(response);
     if (fresh) {
       uiState.snapshot = fresh;
-      if (fresh.activeProvider) {
-        uiState.viewProvider = fresh.activeProvider;
-      }
+      if (fresh.activeProvider) uiState.viewProvider = fresh.activeProvider;
     }
 
     const loginStructured = response.structuredContent as
@@ -323,10 +253,7 @@ async function runAction(
     ) {
       uiState.pendingLogin = loginStructured;
       uiState.activeTab = "accounts";
-      uiState.banner = {
-        text: `Đang mở đăng nhập cho '${loginStructured.alias}'. Hoàn tất trên trình duyệt rồi bấm Làm mới.`,
-        isError: false,
-      };
+      uiState.banner = null;
     } else if (successText) {
       uiState.banner = { text: successText, isError: false };
     } else {
@@ -345,273 +272,210 @@ async function runAction(
   }
 }
 
-function getProviderMetaLine(snapshot: PanelSnapshotPayload): string {
-  if (uiState.viewProvider === "claude") {
-    const claude = snapshot.claude;
-    const ver = claude?.binary?.detectedVersion ?? "Chưa cài Claude CLI";
-    return `${claude?.defaultModel ?? "claude-sonnet-4-5"} · ${ver}`;
-  }
-  if (uiState.viewProvider === "openai-compat") {
-    const compat = snapshot.openaiCompat;
-    const active = compat?.profiles.find((p) => p.id === compat.activeProfileId);
-    return active
-      ? `${active.name} · ${active.defaultModel}`
-      : "DeepSeek · OpenRouter · Groq · Ollama";
-  }
-  const versionText =
-    snapshot.binary?.detectedVersion?.replace(/^codex-cli\s+/i, "v") ??
-    "Chưa cài Codex CLI";
-  return `${snapshot.defaultModel} · ${EFFORT_LABELS[snapshot.defaultReasoningEffort]} · ${versionText}`;
-}
-
 function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
-  const bar = createEl("header", "topbar");
-  const brand = createEl("div", "brand");
+  const bar = el("header", "topbar");
+  const pills = el("div", "provider-pills");
+  pills.setAttribute("role", "tablist");
 
-  const mark = createEl("div", "brand-mark");
-  mark.appendChild(createSvgIcon(ICON_PATHS.bridge, 16));
-  brand.appendChild(mark);
-
-  const copy = createEl("div", "brand-copy");
-  const titleRow = createEl("div", "brand-title-row");
-  titleRow.append(
-    createEl("h1", "brand-title", "Codex · Claude · AI Bridge"),
-    createEl("span", "tag mono", "read-only")
-  );
-  copy.appendChild(titleRow);
-  copy.appendChild(createEl("p", "brand-meta mono", getProviderMetaLine(snapshot)));
-  brand.appendChild(copy);
-  bar.appendChild(brand);
-
-  const actions = createEl("div", "icon-actions");
-
-  const refreshBtn = createEl(
-    "button",
-    uiState.isBusy ? "btn btn-icon is-spinning" : "btn btn-icon"
-  );
-  refreshBtn.title = "Làm mới trạng thái";
-  refreshBtn.setAttribute("aria-label", "Làm mới trạng thái");
-  refreshBtn.disabled = uiState.isBusy;
-  refreshBtn.appendChild(createSvgIcon(ICON_PATHS.refresh, 15));
-  refreshBtn.addEventListener("click", () => {
-    void runAction("codex_accounts_status", { verify_live: false }, "Đã cập nhật trạng thái.");
-  });
-
-  const probeBtn = createEl("button", "btn btn-sm");
-  probeBtn.title = "Kiểm tra kết nối sống tới các nhà cung cấp đang bật";
-  probeBtn.disabled = uiState.isBusy;
-  probeBtn.append(createSvgIcon(ICON_PATHS.pulse, 14), document.createTextNode("Kiểm tra"));
-  probeBtn.addEventListener("click", () => {
-    void runAction(
-      "codex_accounts_status",
-      { verify_live: true },
-      "Đã kiểm tra kết nối sống các nhà cung cấp."
-    );
-  });
-
-  actions.append(refreshBtn, probeBtn);
-  bar.appendChild(actions);
-  return bar;
-}
-
-function renderProviderBar(snapshot: PanelSnapshotPayload): HTMLElement {
-  const bar = createEl("div", "provider-bar");
-  bar.setAttribute("role", "tablist");
-  bar.setAttribute("aria-label", "Chọn nhà cung cấp AI");
-
-  const codexReady =
+  const codexOk =
     Boolean(snapshot.binary) &&
     snapshot.accounts.some((a) => a.isEnabled && a.hasAuthFile && !a.isAuthExpired);
-  const claudeReady =
+  const claudeOk =
     Boolean(snapshot.claude?.binary) &&
-    Boolean(snapshot.claude?.accounts.some((a) => a.isEnabled && a.hasAuthState && !a.isAuthExpired));
-  const compatReady = Boolean(
+    Boolean(
+      snapshot.claude?.accounts.some((a) => a.isEnabled && a.hasAuthState && !a.isAuthExpired)
+    );
+  const apiOk = Boolean(
     snapshot.openaiCompat?.profiles.some(
       (p) => p.isEnabled && (p.hasApiKey || p.preset === "ollama" || p.preset === "lmstudio")
     )
   );
 
-  const providers: Array<{ id: ProviderKind; label: string; dot: string }> = [
-    { id: "codex", label: "OpenAI Codex", dot: codexReady ? "status-dot ok" : "status-dot warn" },
-    { id: "claude", label: "Claude Code", dot: claudeReady ? "status-dot ok" : "status-dot" },
-    { id: "openai-compat", label: "API / Ollama", dot: compatReady ? "status-dot ok" : "status-dot" },
+  const items: Array<{ id: ProviderKind; label: string; dot: string }> = [
+    { id: "codex", label: "Codex", dot: codexOk ? "dot ok" : "dot warn" },
+    { id: "claude", label: "Claude", dot: claudeOk ? "dot ok" : "dot" },
+    { id: "openai-compat", label: "API", dot: apiOk ? "dot ok" : "dot" },
   ];
 
-  for (const item of providers) {
-    const isActive = uiState.viewProvider === item.id;
-    const btn = createEl("button", isActive ? "provider-btn active" : "provider-btn");
+  for (const item of items) {
+    const btn = el(
+      "button",
+      uiState.viewProvider === item.id ? "provider-pill active" : "provider-pill"
+    );
     btn.disabled = uiState.isBusy;
-    btn.append(createEl("span", item.dot), document.createTextNode(item.label));
+    btn.append(el("span", item.dot), document.createTextNode(item.label));
     btn.addEventListener("click", () => {
       uiState.viewProvider = item.id;
       uiState.isAddOpen = false;
       uiState.pendingLogin = null;
-      void runAction(
-        "provider_manage",
-        { action: "set_active_provider", provider: item.id },
-        `Đang dùng nhà cung cấp: ${item.label}.`
-      );
+      void runAction("provider_manage", {
+        action: "set_active_provider",
+        provider: item.id,
+      });
     });
-    bar.appendChild(btn);
+    pills.appendChild(btn);
   }
+  bar.appendChild(pills);
+
+  const actions = el("div", "top-actions");
+
+  const probeBtn = el("button", "btn btn-ghost");
+  probeBtn.title = "Kiểm tra kết nối trực tiếp";
+  probeBtn.disabled = uiState.isBusy;
+  probeBtn.append(createIcon(ICONS.pulse, 13), document.createTextNode("Kiểm tra"));
+  probeBtn.addEventListener("click", () => {
+    void runAction("codex_accounts_status", { verify_live: true }, "Đã kiểm tra kết nối.");
+  });
+
+  const refreshBtn = el(
+    "button",
+    uiState.isBusy ? "btn btn-icon spinning" : "btn btn-icon"
+  );
+  refreshBtn.title = "Làm mới";
+  refreshBtn.setAttribute("aria-label", "Làm mới");
+  refreshBtn.disabled = uiState.isBusy;
+  refreshBtn.appendChild(createIcon(ICONS.refresh, 14));
+  refreshBtn.addEventListener("click", () => {
+    void runAction("codex_accounts_status", { verify_live: false });
+  });
+
+  actions.append(probeBtn, refreshBtn);
+  bar.appendChild(actions);
   return bar;
 }
 
-function renderOverviewCard(snapshot: PanelSnapshotPayload): HTMLElement {
-  const overview = createEl("section", "overview-card");
+function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
+  const card = el("section", "overview");
+  const strip = el("div", "chip-strip");
 
-  // Top 1-click account / profile switcher strip
-  const strip = createEl("div", "account-bar");
   let usage: TokenUsageMetrics = snapshot.totalUsage;
-  let totalCalls = snapshot.totalCalls;
+  let calls = snapshot.totalCalls;
   let readySub = "";
-  let outSub = "Phản hồi sinh ra";
+  let outSub = "Phản hồi";
 
   if (uiState.viewProvider === "codex") {
     for (const acc of snapshot.accounts) {
-      const tone = getCodexAccountTone(acc);
-      const chip = createEl("button", acc.isActivePrimary ? "acc-chip active" : "acc-chip");
+      const tone = codexTone(acc);
+      const chip = el("button", acc.isActivePrimary ? "chip active" : "chip");
       chip.disabled = uiState.isBusy;
-      chip.append(createEl("span", tone.dotClass), document.createTextNode(acc.alias));
+      chip.append(el("span", tone.dot), document.createTextNode(acc.alias));
       chip.addEventListener("click", () => {
         if (acc.isActivePrimary) {
           uiState.activeTab = "accounts";
           renderApp();
           return;
         }
-        void runAction(
-          "codex_account_manage",
-          { action: "set_active", alias: acc.alias },
-          `Đã chọn Codex '${acc.alias}'.`
-        );
+        void runAction("codex_account_manage", { action: "set_active", alias: acc.alias });
       });
       strip.appendChild(chip);
     }
-    const readyCount = snapshot.accounts.filter(
+    const ready = snapshot.accounts.filter(
       (a) => a.isEnabled && a.hasAuthFile && !a.isAuthExpired && !a.isInCooldown
     ).length;
-    readySub = `${readyCount}/${snapshot.accounts.length} acc sẵn sàng`;
+    readySub = `${ready}/${snapshot.accounts.length} sẵn sàng`;
     if (usage.reasoningOutputTokens > 0) {
-      outSub = `Reasoning ${formatCompactNum(usage.reasoningOutputTokens)}`;
+      outSub = `Suy luận ${fmtNum(usage.reasoningOutputTokens)}`;
     }
   } else if (uiState.viewProvider === "claude") {
-    const claude = snapshot.claude;
-    if (claude) {
-      usage = claude.totalUsage;
-      totalCalls = claude.totalCalls;
-      for (const acc of claude.accounts) {
-        const tone = getClaudeAccountTone(acc);
-        const chip = createEl("button", acc.isActivePrimary ? "acc-chip active" : "acc-chip");
-        chip.disabled = uiState.isBusy;
-        chip.append(createEl("span", tone.dotClass), document.createTextNode(acc.alias));
-        chip.addEventListener("click", () => {
-          if (acc.isActivePrimary) {
-            uiState.activeTab = "accounts";
-            renderApp();
-            return;
-          }
-          void runAction(
-            "claude_account_manage",
-            { action: "set_active", alias: acc.alias },
-            `Đã chọn Claude '${acc.alias}'.`
-          );
-        });
-        strip.appendChild(chip);
-      }
-      const readyCount = claude.accounts.filter(
-        (a) => a.isEnabled && a.hasAuthState && !a.isAuthExpired && !a.isInCooldown
-      ).length;
-      readySub = `${readyCount}/${claude.accounts.length} acc sẵn sàng`;
-      if (claude.totalCostUsd > 0) {
-        outSub = `Chi phí ~$${claude.totalCostUsd.toFixed(4)}`;
-      }
+    const claude = snapshot.claude!;
+    usage = claude.totalUsage;
+    calls = claude.totalCalls;
+    for (const acc of claude.accounts) {
+      const tone = claudeTone(acc);
+      const chip = el("button", acc.isActivePrimary ? "chip active" : "chip");
+      chip.disabled = uiState.isBusy;
+      chip.append(el("span", tone.dot), document.createTextNode(acc.alias));
+      chip.addEventListener("click", () => {
+        if (acc.isActivePrimary) {
+          uiState.activeTab = "accounts";
+          renderApp();
+          return;
+        }
+        void runAction("claude_account_manage", { action: "set_active", alias: acc.alias });
+      });
+      strip.appendChild(chip);
     }
+    const ready = claude.accounts.filter(
+      (a) => a.isEnabled && a.hasAuthState && !a.isAuthExpired && !a.isInCooldown
+    ).length;
+    readySub = `${ready}/${claude.accounts.length} sẵn sàng`;
+    if (claude.totalCostUsd > 0) outSub = `~$${claude.totalCostUsd.toFixed(4)}`;
   } else {
-    const compat = snapshot.openaiCompat;
-    if (compat) {
-      usage = compat.totalUsage;
-      totalCalls = compat.totalCalls;
-      for (const p of compat.profiles) {
-        const tone = getCompatProfileTone(p);
-        const chip = createEl("button", p.isActive ? "acc-chip active" : "acc-chip");
-        chip.disabled = uiState.isBusy;
-        chip.append(createEl("span", tone.dotClass), document.createTextNode(p.name));
-        chip.addEventListener("click", () => {
-          if (p.isActive) {
-            uiState.activeTab = "accounts";
-            renderApp();
-            return;
-          }
-          void runAction(
-            "provider_manage",
-            { action: "set_active_profile", profile_id: p.id },
-            `Đã chọn API '${p.name}'.`
-          );
-        });
-        strip.appendChild(chip);
-      }
-      if (compat.profiles.length === 0) {
-        strip.appendChild(createEl("span", "field-hint", "Chưa có profile API"));
-      }
-      readySub = `${compat.profiles.length} profile API`;
+    const compat = snapshot.openaiCompat!;
+    usage = compat.totalUsage;
+    calls = compat.totalCalls;
+    for (const p of compat.profiles) {
+      const tone = compatTone(p);
+      const chip = el("button", p.isActive ? "chip active" : "chip");
+      chip.disabled = uiState.isBusy;
+      chip.append(el("span", tone.dot), document.createTextNode(p.name));
+      chip.addEventListener("click", () => {
+        if (p.isActive) {
+          uiState.activeTab = "accounts";
+          renderApp();
+          return;
+        }
+        void runAction("provider_manage", { action: "set_active_profile", profile_id: p.id });
+      });
+      strip.appendChild(chip);
     }
+    if (compat.profiles.length === 0) {
+      strip.appendChild(el("span", "muted", "Chưa kết nối API"));
+    }
+    readySub = `${compat.profiles.length} kết nối`;
   }
 
-  const addChip = createEl("button", "acc-chip add-chip");
+  const addChip = el("button", "chip add");
   addChip.disabled = uiState.isBusy;
-  addChip.append(
-    createSvgIcon(ICON_PATHS.plus, 13),
-    document.createTextNode(uiState.viewProvider === "openai-compat" ? "Thêm API" : "Thêm acc")
-  );
+  addChip.title = uiState.viewProvider === "openai-compat" ? "Thêm API" : "Thêm tài khoản";
+  addChip.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm"));
   addChip.addEventListener("click", () => {
     uiState.activeTab = "accounts";
     uiState.isAddOpen = true;
     renderApp();
   });
   strip.appendChild(addChip);
-  overview.appendChild(strip);
+  card.appendChild(strip);
 
-  // Metrics strip
-  const metrics = createEl("div", "metrics-strip");
-  const cachePct = calcCacheRate(usage);
+  const metrics = el("div", "metrics num");
+  const pct = cachePct(usage);
 
-  const inCell = createEl("div", "metric-cell");
-  inCell.append(
-    createEl("span", "metric-label", "Input tokens"),
-    createEl("span", "metric-val mono", formatCompactNum(usage.inputTokens)),
-    createEl("span", "metric-sub tabular", `Cache ${cachePct}% (${formatCompactNum(usage.cachedInputTokens)})`)
+  const mIn = el("div", "metric");
+  mIn.append(
+    el("span", "metric-k", "Input"),
+    el("span", "metric-v", fmtNum(usage.inputTokens)),
+    el("span", "metric-s", `Cache ${pct}%`)
   );
 
-  const outCell = createEl("div", "metric-cell");
-  outCell.append(
-    createEl("span", "metric-label", "Output tokens"),
-    createEl("span", "metric-val mono", formatCompactNum(usage.outputTokens)),
-    createEl("span", "metric-sub tabular", outSub)
+  const mOut = el("div", "metric");
+  mOut.append(
+    el("span", "metric-k", "Output"),
+    el("span", "metric-v", fmtNum(usage.outputTokens)),
+    el("span", "metric-s", outSub)
   );
 
-  const callCell = createEl("div", "metric-cell");
-  callCell.append(
-    createEl("span", "metric-label", "Lượt gọi"),
-    createEl("span", "metric-val mono", String(totalCalls)),
-    createEl("span", "metric-sub tabular", readySub)
+  const mCalls = el("div", "metric");
+  mCalls.append(
+    el("span", "metric-k", "Lượt gọi"),
+    el("span", "metric-v", String(calls)),
+    el("span", "metric-s", readySub)
   );
 
-  metrics.append(inCell, outCell, callCell);
-  overview.appendChild(metrics);
+  metrics.append(mIn, mOut, mCalls);
+  card.appendChild(metrics);
 
-  const meter = createEl("div", "cache-meter");
-  meter.title = `Prompt cache hit rate: ${cachePct}%`;
-  const fill = createEl("div", "cache-meter-fill");
-  fill.style.width = `${cachePct}%`;
-  meter.appendChild(fill);
-  overview.appendChild(meter);
+  const bar = el("div", "cache-bar");
+  const fill = el("div", "cache-bar-fill");
+  fill.style.width = `${pct}%`;
+  bar.appendChild(fill);
+  card.appendChild(bar);
 
-  return overview;
+  return card;
 }
 
-function renderNavTabs(snapshot: PanelSnapshotPayload): HTMLElement {
-  const nav = createEl("nav", "nav-tabs");
-  const countAcc =
+function renderTabs(snapshot: PanelSnapshotPayload): HTMLElement {
+  const nav = el("nav", "tabs");
+  const accCount =
     uiState.viewProvider === "claude"
       ? (snapshot.claude?.accounts.length ?? 0)
       : uiState.viewProvider === "openai-compat"
@@ -619,26 +483,23 @@ function renderNavTabs(snapshot: PanelSnapshotPayload): HTMLElement {
         : snapshot.accounts.length;
 
   const tabs: Array<{ id: ActiveTab; label: string; count?: number }> = [
-    { id: "controls", label: "Điều khiển" },
+    { id: "controls", label: "Model" },
     {
       id: "accounts",
-      label: uiState.viewProvider === "openai-compat" ? "Cấu hình API" : "Tài khoản",
-      count: countAcc,
+      label: uiState.viewProvider === "openai-compat" ? "API" : "Tài khoản",
+      count: accCount,
     },
     { id: "activity", label: "Lịch sử", count: snapshot.recentActivity.length },
   ];
 
-  for (const tab of tabs) {
-    const btn = createEl(
-      "button",
-      uiState.activeTab === tab.id ? "tab-btn active" : "tab-btn"
-    );
-    btn.appendChild(document.createTextNode(tab.label));
-    if (tab.count !== undefined) {
-      btn.appendChild(createEl("span", "tab-count tabular", String(tab.count)));
+  for (const t of tabs) {
+    const btn = el("button", uiState.activeTab === t.id ? "tab active" : "tab");
+    btn.appendChild(document.createTextNode(t.label));
+    if (t.count !== undefined && t.count > 0) {
+      btn.appendChild(el("span", "tab-num num", String(t.count)));
     }
     btn.addEventListener("click", () => {
-      uiState.activeTab = tab.id;
+      uiState.activeTab = t.id;
       renderApp();
     });
     nav.appendChild(btn);
@@ -646,18 +507,16 @@ function renderNavTabs(snapshot: PanelSnapshotPayload): HTMLElement {
   return nav;
 }
 
-function renderQuickPromptBar(placeholder: string, prefixText: string): HTMLElement | null {
-  if (!uiState.canSendMessage) {
-    return null;
-  }
-  const promptRow = createEl("div", "prompt-bar");
-  const input = createEl("input", "input-ctrl");
+function renderAskBar(placeholder: string, prefixText: string): HTMLElement | null {
+  if (!uiState.canSendMessage) return null;
+  const row = el("div", "ask-row");
+  const input = el("input", "input");
   input.placeholder = placeholder;
-  const sendBtn = createEl("button", "btn btn-primary");
-  sendBtn.disabled = uiState.isBusy;
-  sendBtn.append(createSvgIcon(ICON_PATHS.send, 14), document.createTextNode("Gửi"));
+  const btn = el("button", "btn btn-primary");
+  btn.disabled = uiState.isBusy;
+  btn.append(createIcon(ICONS.send, 13), document.createTextNode("Gửi"));
 
-  const sendNow = (): void => {
+  const send = (): void => {
     const text = input.value.trim();
     if (!text) return;
     input.value = "";
@@ -666,405 +525,327 @@ function renderQuickPromptBar(placeholder: string, prefixText: string): HTMLElem
       content: [{ type: "text", text: `${prefixText}: ${text}` }],
     });
   };
-  sendBtn.addEventListener("click", sendNow);
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") sendNow();
+  btn.addEventListener("click", send);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") send();
   });
-  promptRow.append(input, sendBtn);
-  return promptRow;
+  row.append(input, btn);
+  return row;
 }
 
 function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
-  const card = createEl("section", "panel-card");
+  const box = el("section", "surface");
 
   if (uiState.viewProvider === "codex") {
     if (!snapshot.binary) {
-      const notice = createEl("div", "notice-box");
-      notice.append(
-        createEl("strong", undefined, "Chưa phát hiện OpenAI Codex CLI trên máy"),
-        createEl("span", "mono", "npm install -g @openai/codex")
+      const n = el("div", "notice");
+      n.append(
+        el("span", undefined, "Chưa cài OpenAI Codex CLI"),
+        el("span", "mono muted", "npm install -g @openai/codex")
       );
-      card.appendChild(notice);
+      box.appendChild(n);
     }
 
-    const modelGroup = createEl("div", "field-group");
-    const modelHead = createEl("div", "field-header");
-    modelHead.append(
-      createEl("label", "field-label", "Model OpenAI Codex mặc định"),
-      createEl("span", "field-hint mono", snapshot.defaultModel)
-    );
-    modelGroup.appendChild(modelHead);
-
-    const select = createEl("select", "select-ctrl");
-    select.disabled = uiState.isBusy;
-    for (const item of snapshot.availableModels) {
+    const mField = el("div", "row-field");
+    mField.appendChild(el("label", "label", "Model"));
+    const sel = el("select", "select");
+    sel.disabled = uiState.isBusy;
+    for (const m of snapshot.availableModels) {
       const opt = document.createElement("option");
-      opt.value = item.slug;
-      opt.textContent = `${item.displayName} (${item.slug})`;
-      select.appendChild(opt);
+      opt.value = m.slug;
+      opt.textContent = m.displayName;
+      sel.appendChild(opt);
     }
-    if (!snapshot.availableModels.some((item) => item.slug === snapshot.defaultModel)) {
-      const customOpt = document.createElement("option");
-      customOpt.value = snapshot.defaultModel;
-      customOpt.textContent = snapshot.defaultModel;
-      select.appendChild(customOpt);
+    if (!snapshot.availableModels.some((m) => m.slug === snapshot.defaultModel)) {
+      const opt = document.createElement("option");
+      opt.value = snapshot.defaultModel;
+      opt.textContent = snapshot.defaultModel;
+      sel.appendChild(opt);
     }
-    select.value = snapshot.defaultModel;
-    select.addEventListener("change", () => {
-      void runAction(
-        "codex_account_manage",
-        {
-          action: "set_default_model",
-          model: select.value,
-          reasoning_effort: snapshot.defaultReasoningEffort,
-        },
-        `Đã chọn model ${select.value}.`
-      );
+    sel.value = snapshot.defaultModel;
+    sel.addEventListener("change", () => {
+      void runAction("codex_account_manage", {
+        action: "set_default_model",
+        model: sel.value,
+        reasoning_effort: snapshot.defaultReasoningEffort,
+      });
     });
-    modelGroup.appendChild(select);
+    mField.appendChild(sel);
 
-    const quickFavs = snapshot.availableModels.filter((item) =>
-      CODEX_FAVORITES.includes(item.slug)
-    );
-    if (quickFavs.length > 0) {
-      const favRow = createEl("div", "quick-models");
-      for (const fav of quickFavs) {
-        const btn = createEl(
+    const favs = snapshot.availableModels.filter((m) => CODEX_FAVORITES.includes(m.slug));
+    if (favs.length > 0) {
+      const qr = el("div", "quick-row");
+      for (const fav of favs) {
+        const b = el(
           "button",
-          fav.slug === snapshot.defaultModel ? "choice-btn active" : "choice-btn",
+          fav.slug === snapshot.defaultModel ? "pill-btn active" : "pill-btn",
           fav.displayName
         );
-        btn.disabled = uiState.isBusy;
-        btn.addEventListener("click", () => {
-          void runAction(
-            "codex_account_manage",
-            {
-              action: "set_default_model",
-              model: fav.slug,
-              reasoning_effort: snapshot.defaultReasoningEffort,
-            },
-            `Đã chọn model ${fav.displayName}.`
-          );
+        b.disabled = uiState.isBusy;
+        b.addEventListener("click", () => {
+          void runAction("codex_account_manage", {
+            action: "set_default_model",
+            model: fav.slug,
+            reasoning_effort: snapshot.defaultReasoningEffort,
+          });
         });
-        favRow.appendChild(btn);
+        qr.appendChild(b);
       }
-      modelGroup.appendChild(favRow);
+      mField.appendChild(qr);
     }
-    card.appendChild(modelGroup);
+    box.appendChild(mField);
 
-    const activeModel = snapshot.availableModels.find(
-      (item) => item.slug === snapshot.defaultModel
-    );
+    const activeModel = snapshot.availableModels.find((m) => m.slug === snapshot.defaultModel);
     const efforts: ReasoningEffort[] = activeModel?.supportedEfforts ?? [
       "low",
       "medium",
       "high",
       "xhigh",
     ];
-    const effortGroup = createEl("div", "field-group");
-    const effortHead = createEl("div", "field-header");
-    effortHead.append(
-      createEl("span", "field-label", "Độ sâu suy luận"),
-      createEl("span", "field-hint", "Low nhanh · High/Extra sâu")
-    );
-    effortGroup.appendChild(effortHead);
-    const effortSeg = createEl("div", "segmented");
+    const eField = el("div", "row-field");
+    eField.appendChild(el("span", "label", "Suy luận"));
+    const eSeg = el("div", "seg");
     for (const eff of efforts) {
-      const itemBtn = createEl(
+      const b = el(
         "button",
-        eff === snapshot.defaultReasoningEffort ? "seg-item active" : "seg-item",
+        eff === snapshot.defaultReasoningEffort ? "seg-btn active" : "seg-btn",
         EFFORT_LABELS[eff]
       );
-      itemBtn.disabled = uiState.isBusy;
-      itemBtn.addEventListener("click", () => {
-        void runAction(
-          "codex_account_manage",
-          {
-            action: "set_default_model",
-            model: snapshot.defaultModel,
-            reasoning_effort: eff,
-          },
-          `Đã chuyển mức suy luận sang ${EFFORT_LABELS[eff]}.`
-        );
+      b.disabled = uiState.isBusy;
+      b.addEventListener("click", () => {
+        void runAction("codex_account_manage", {
+          action: "set_default_model",
+          model: snapshot.defaultModel,
+          reasoning_effort: eff,
+        });
       });
-      effortSeg.appendChild(itemBtn);
+      eSeg.appendChild(b);
     }
-    effortGroup.appendChild(effortSeg);
-    card.appendChild(effortGroup);
+    eField.appendChild(eSeg);
+    box.appendChild(eField);
 
-    const stratGroup = createEl("div", "field-group");
-    const activeStrat =
-      STRATEGY_ITEMS.find((s) => s.key === snapshot.routingStrategy) ?? STRATEGY_ITEMS[0]!;
-    stratGroup.appendChild(createEl("span", "field-label", "Điều phối nhiều tài khoản Codex"));
-    const stratSeg = createEl("div", "segmented nowrap-3");
-    for (const strat of STRATEGY_ITEMS) {
-      const btn = createEl(
+    const sField = el("div", "row-field");
+    sField.appendChild(el("span", "label", "Chế độ"));
+    const sSeg = el("div", "seg");
+    for (const st of STRATEGY_ITEMS) {
+      const b = el(
         "button",
-        strat.key === snapshot.routingStrategy ? "seg-item active" : "seg-item",
-        strat.label
+        st.key === snapshot.routingStrategy ? "seg-btn active" : "seg-btn",
+        st.label
       );
-      btn.disabled = uiState.isBusy;
-      btn.addEventListener("click", () => {
-        void runAction(
-          "codex_account_manage",
-          { action: "set_strategy", strategy: strat.key },
-          `Đã chuyển chế độ Codex: ${strat.label}.`
-        );
+      b.title = st.tip;
+      b.disabled = uiState.isBusy;
+      b.addEventListener("click", () => {
+        void runAction("codex_account_manage", { action: "set_strategy", strategy: st.key });
       });
-      stratSeg.appendChild(btn);
+      sSeg.appendChild(b);
     }
-    stratGroup.append(stratSeg, createEl("span", "field-hint", activeStrat.hint));
-    card.appendChild(stratGroup);
+    sField.appendChild(sSeg);
+    box.appendChild(sField);
 
-    const promptBar = renderQuickPromptBar(
-      `Hỏi ${snapshot.defaultModel} (acc: ${snapshot.activePrimaryAccount})...`,
+    const ask = renderAskBar(
+      `Hỏi ${snapshot.defaultModel}...`,
       `Dùng codex_ask (provider=codex, model=${snapshot.defaultModel}, effort=${snapshot.defaultReasoningEffort}, account=${snapshot.activePrimaryAccount})`
     );
-    if (promptBar) card.appendChild(promptBar);
-    return card;
+    if (ask) box.appendChild(ask);
+    return box;
   }
 
   if (uiState.viewProvider === "claude") {
     const claude = snapshot.claude!;
     if (!claude.binary) {
-      const notice = createEl("div", "notice-box");
-      notice.append(
-        createEl("strong", undefined, "Chưa phát hiện Claude Code CLI trên máy"),
-        createEl("span", "mono", "npm install -g @anthropic-ai/claude-code"),
-        createEl(
-          "span",
-          "field-hint",
-          "Sau khi cài, bấm tab Tài khoản để đăng nhập gói Claude Pro/Max/Team hoặc đặt ANTHROPIC_API_KEY."
-        )
+      const n = el("div", "notice");
+      n.append(
+        el("span", undefined, "Chưa cài Claude Code CLI"),
+        el("span", "mono muted", "npm install -g @anthropic-ai/claude-code")
       );
-      card.appendChild(notice);
+      box.appendChild(n);
     }
 
-    const modelGroup = createEl("div", "field-group");
-    const modelHead = createEl("div", "field-header");
-    modelHead.append(
-      createEl("label", "field-label", "Model Claude Code mặc định"),
-      createEl("span", "field-hint mono", claude.defaultModel)
-    );
-    modelGroup.appendChild(modelHead);
-
-    const select = createEl("select", "select-ctrl");
-    select.disabled = uiState.isBusy;
-    for (const item of claude.availableModels) {
+    const mField = el("div", "row-field");
+    mField.appendChild(el("label", "label", "Model"));
+    const sel = el("select", "select");
+    sel.disabled = uiState.isBusy;
+    for (const m of claude.availableModels) {
       const opt = document.createElement("option");
-      opt.value = item.slug;
-      opt.textContent = `${item.displayName} (${item.slug})`;
-      select.appendChild(opt);
+      opt.value = m.slug;
+      opt.textContent = m.displayName;
+      sel.appendChild(opt);
     }
-    select.value = claude.defaultModel;
-    select.addEventListener("change", () => {
-      void runAction(
-        "claude_account_manage",
-        { action: "set_default_model", model: select.value },
-        `Đã chọn model Claude ${select.value}.`
-      );
+    sel.value = claude.defaultModel;
+    sel.addEventListener("change", () => {
+      void runAction("claude_account_manage", {
+        action: "set_default_model",
+        model: sel.value,
+      });
     });
-    modelGroup.appendChild(select);
+    mField.appendChild(sel);
 
-    const favRow = createEl("div", "quick-models");
-    for (const item of claude.availableModels.filter((m) =>
-      CLAUDE_FAVORITES.includes(m.slug)
-    )) {
-      const btn = createEl(
+    const qr = el("div", "quick-row");
+    for (const fav of claude.availableModels.filter((m) => CLAUDE_FAVORITES.includes(m.slug))) {
+      const b = el(
         "button",
-        item.slug === claude.defaultModel ? "choice-btn active" : "choice-btn",
-        item.displayName
+        fav.slug === claude.defaultModel ? "pill-btn active" : "pill-btn",
+        fav.displayName
       );
-      btn.disabled = uiState.isBusy;
-      btn.addEventListener("click", () => {
-        void runAction(
-          "claude_account_manage",
-          { action: "set_default_model", model: item.slug },
-          `Đã chọn model ${item.displayName}.`
-        );
+      b.disabled = uiState.isBusy;
+      b.addEventListener("click", () => {
+        void runAction("claude_account_manage", {
+          action: "set_default_model",
+          model: fav.slug,
+        });
       });
-      favRow.appendChild(btn);
+      qr.appendChild(b);
     }
-    modelGroup.appendChild(favRow);
-    card.appendChild(modelGroup);
+    mField.appendChild(qr);
+    box.appendChild(mField);
 
-    const stratGroup = createEl("div", "field-group");
-    const activeStrat =
-      STRATEGY_ITEMS.find((s) => s.key === claude.routingStrategy) ?? STRATEGY_ITEMS[0]!;
-    stratGroup.appendChild(createEl("span", "field-label", "Điều phối nhiều tài khoản Claude"));
-    const stratSeg = createEl("div", "segmented nowrap-3");
-    for (const strat of STRATEGY_ITEMS) {
-      const btn = createEl(
+    const sField = el("div", "row-field");
+    sField.appendChild(el("span", "label", "Chế độ"));
+    const sSeg = el("div", "seg");
+    for (const st of STRATEGY_ITEMS) {
+      const b = el(
         "button",
-        strat.key === claude.routingStrategy ? "seg-item active" : "seg-item",
-        strat.label
+        st.key === claude.routingStrategy ? "seg-btn active" : "seg-btn",
+        st.label
       );
-      btn.disabled = uiState.isBusy;
-      btn.addEventListener("click", () => {
-        void runAction(
-          "claude_account_manage",
-          { action: "set_strategy", strategy: strat.key },
-          `Đã chuyển chế độ Claude: ${strat.label}.`
-        );
+      b.title = st.tip;
+      b.disabled = uiState.isBusy;
+      b.addEventListener("click", () => {
+        void runAction("claude_account_manage", { action: "set_strategy", strategy: st.key });
       });
-      stratSeg.appendChild(btn);
+      sSeg.appendChild(b);
     }
-    stratGroup.append(stratSeg, createEl("span", "field-hint", activeStrat.hint));
-    card.appendChild(stratGroup);
+    sField.appendChild(sSeg);
+    box.appendChild(sField);
 
-    const promptBar = renderQuickPromptBar(
-      `Hỏi ${claude.defaultModel} (acc: ${claude.activePrimaryAccount})...`,
+    const ask = renderAskBar(
+      `Hỏi ${claude.defaultModel}...`,
       `Dùng codex_ask (provider=claude, model=${claude.defaultModel}, account=${claude.activePrimaryAccount})`
     );
-    if (promptBar) card.appendChild(promptBar);
-    return card;
+    if (ask) box.appendChild(ask);
+    return box;
   }
 
-  // OpenAI-Compatible Controls
+  // OpenAI-Compatible API Controls
   const compat = snapshot.openaiCompat!;
-  const activeProfile = compat.profiles.find((p) => p.id === compat.activeProfileId);
+  const active = compat.profiles.find((p) => p.id === compat.activeProfileId);
 
-  if (!activeProfile) {
-    const notice = createEl("div", "notice-box");
-    notice.append(
-      createEl("strong", undefined, "Chưa thêm cấu hình API / Ollama nào"),
-      createEl(
-        "span",
-        "field-hint",
-        "Hỗ trợ DeepSeek, OpenRouter, Groq, xAI Grok, Ollama & LM Studio cục bộ (không cài thêm package)."
-      )
+  if (!active) {
+    const n = el("div", "notice");
+    n.append(
+      el("span", undefined, "Chưa cấu hình API ngoài"),
+      el("span", "muted", "Hỗ trợ DeepSeek, OpenRouter, Groq, xAI, Ollama và LM Studio.")
     );
-    const goAdd = createEl("button", "btn btn-primary", "Thêm cấu hình API ngay");
-    goAdd.addEventListener("click", () => {
+    const go = el("button", "btn btn-primary", "Thêm API");
+    go.addEventListener("click", () => {
       uiState.activeTab = "accounts";
       uiState.isAddOpen = true;
       renderApp();
     });
-    card.append(notice, goAdd);
-    return card;
+    box.append(n, go);
+    return box;
   }
 
-  const profGroup = createEl("div", "field-group");
-  const profHead = createEl("div", "field-header");
-  profHead.append(
-    createEl("label", "field-label", "Profile API đang dùng"),
-    createEl("span", "field-hint mono", activeProfile.baseUrl)
-  );
-  profGroup.appendChild(profHead);
+  const pField = el("div", "row-field");
+  const pHead = el("div", "row-head");
+  pHead.append(el("label", "label", "Kết nối"), el("span", "muted mono", active.baseUrl));
+  pField.appendChild(pHead);
 
-  const profSel = createEl("select", "select-ctrl");
-  profSel.disabled = uiState.isBusy;
+  const pSel = el("select", "select");
+  pSel.disabled = uiState.isBusy;
   for (const p of compat.profiles) {
     const opt = document.createElement("option");
     opt.value = p.id;
-    opt.textContent = `${p.name} — ${p.defaultModel}`;
-    profSel.appendChild(opt);
+    opt.textContent = `${p.name} · ${p.defaultModel}`;
+    pSel.appendChild(opt);
   }
-  profSel.value = activeProfile.id;
-  profSel.addEventListener("change", () => {
-    void runAction(
-      "provider_manage",
-      { action: "set_active_profile", profile_id: profSel.value },
-      `Đã chuyển sang API '${profSel.value}'.`
-    );
+  pSel.value = active.id;
+  pSel.addEventListener("change", () => {
+    void runAction("provider_manage", { action: "set_active_profile", profile_id: pSel.value });
   });
-  profGroup.appendChild(profSel);
-  card.appendChild(profGroup);
+  pField.appendChild(pSel);
+  box.appendChild(pField);
 
-  const modelGroup = createEl("div", "field-group");
-  modelGroup.appendChild(createEl("label", "field-label", "Model mặc định của profile"));
-  const modelRow = createEl("div", "prompt-bar");
-  modelRow.style.borderTop = "none";
-  modelRow.style.paddingTop = "0";
-  const modelInput = createEl("input", "input-ctrl mono");
-  modelInput.value = activeProfile.defaultModel;
-  const saveModelBtn = createEl("button", "btn", "Lưu model");
-  saveModelBtn.disabled = uiState.isBusy;
-  saveModelBtn.addEventListener("click", () => {
-    const nextModel = modelInput.value.trim();
-    if (!nextModel) return;
-    void runAction(
-      "provider_manage",
-      {
-        action: "upsert_profile",
-        profile_id: activeProfile.id,
-        name: activeProfile.name,
-        preset: activeProfile.preset,
-        base_url: activeProfile.baseUrl,
-        default_model: nextModel,
-      },
-      `Đã đổi model của ${activeProfile.name} sang ${nextModel}.`
-    );
+  const mField = el("div", "row-field");
+  mField.appendChild(el("label", "label", "Model"));
+  const mRow = el("div", "ask-row");
+  mRow.style.borderTop = "none";
+  mRow.style.paddingTop = "0";
+  const mInput = el("input", "input mono");
+  mInput.value = active.defaultModel;
+  const saveM = el("button", "btn", "Lưu");
+  saveM.disabled = uiState.isBusy;
+  saveM.addEventListener("click", () => {
+    const next = mInput.value.trim();
+    if (!next) return;
+    void runAction("provider_manage", {
+      action: "upsert_profile",
+      profile_id: active.id,
+      name: active.name,
+      preset: active.preset,
+      base_url: active.baseUrl,
+      default_model: next,
+    });
   });
-  modelRow.append(modelInput, saveModelBtn);
-  modelGroup.appendChild(modelRow);
+  mRow.append(mInput, saveM);
+  mField.appendChild(mRow);
 
-  const presetDef = compat.presets.find((pr) => pr.id === activeProfile.preset);
-  const suggestions =
-    activeProfile.discoveredModels && activeProfile.discoveredModels.length > 0
-      ? activeProfile.discoveredModels.slice(0, 6)
+  const presetDef = compat.presets.find((pr) => pr.id === active.preset);
+  const sugs =
+    active.discoveredModels && active.discoveredModels.length > 0
+      ? active.discoveredModels.slice(0, 6)
       : (presetDef?.suggestedModels ?? []);
-  if (suggestions.length > 0) {
-    const sugRow = createEl("div", "quick-models");
-    for (const slug of suggestions) {
-      const btn = createEl(
+  if (sugs.length > 0) {
+    const qr = el("div", "quick-row");
+    for (const slug of sugs) {
+      const b = el(
         "button",
-        slug === activeProfile.defaultModel ? "choice-btn active mono" : "choice-btn mono",
+        slug === active.defaultModel ? "pill-btn active mono" : "pill-btn mono",
         slug
       );
-      btn.disabled = uiState.isBusy;
-      btn.addEventListener("click", () => {
-        void runAction(
-          "provider_manage",
-          {
-            action: "upsert_profile",
-            profile_id: activeProfile.id,
-            name: activeProfile.name,
-            preset: activeProfile.preset,
-            base_url: activeProfile.baseUrl,
-            default_model: slug,
-          },
-          `Đã chọn model ${slug}.`
-        );
+      b.disabled = uiState.isBusy;
+      b.addEventListener("click", () => {
+        void runAction("provider_manage", {
+          action: "upsert_profile",
+          profile_id: active.id,
+          name: active.name,
+          preset: active.preset,
+          base_url: active.baseUrl,
+          default_model: slug,
+        });
       });
-      sugRow.appendChild(btn);
+      qr.appendChild(b);
     }
-    modelGroup.appendChild(sugRow);
+    mField.appendChild(qr);
   }
-  card.appendChild(modelGroup);
+  box.appendChild(mField);
 
-  const promptBar = renderQuickPromptBar(
-    `Hỏi ${activeProfile.defaultModel} (${activeProfile.name})...`,
-    `Dùng codex_ask (provider=openai-compat, profile_id=${activeProfile.id}, model=${activeProfile.defaultModel})`
+  const ask = renderAskBar(
+    `Hỏi ${active.defaultModel}...`,
+    `Dùng codex_ask (provider=openai-compat, profile_id=${active.id}, model=${active.defaultModel})`
   );
-  if (promptBar) card.appendChild(promptBar);
-  return card;
+  if (ask) box.appendChild(ask);
+  return box;
 }
 
-function renderPendingLoginCallout(card: HTMLElement): void {
+function renderLoginCallout(container: HTMLElement): void {
   if (!uiState.pendingLogin) return;
   const info = uiState.pendingLogin;
-  const callout = createEl("div", "login-callout");
-  callout.appendChild(
-    createEl("span", "field-label", `Đang chờ đăng nhập cho '${info.alias}'`)
-  );
-  if (info.userCode) {
-    callout.appendChild(createEl("div", "code-display", info.userCode));
-  }
-  callout.appendChild(createEl("span", "field-hint", info.instructions));
-  if (info.verificationUrl) {
-    callout.appendChild(createEl("div", "oauth-url-box", info.verificationUrl));
-  }
+  const callout = el("div", "callout");
+  callout.appendChild(el("span", "label", `Đăng nhập '${info.alias}'`));
+  if (info.userCode) callout.appendChild(el("div", "code-big", info.userCode));
+  if (info.verificationUrl) callout.appendChild(el("div", "url-box", info.verificationUrl));
 
-  const btns = createEl("div", "acc-btn-group");
+  const btns = el("div", "list-actions");
   if (info.verificationUrl) {
-    const copyBtn = createEl("button", "btn btn-sm");
-    copyBtn.append(createSvgIcon(ICON_PATHS.copy, 13), document.createTextNode("Sao chép link"));
+    const copyBtn = el("button", "btn");
+    copyBtn.append(createIcon(ICONS.copy, 12), document.createTextNode("Chép link"));
     copyBtn.addEventListener("click", () => {
       if (navigator.clipboard) {
         void navigator.clipboard.writeText(info.verificationUrl!);
         uiState.banner = {
-          text: "Đã sao chép link OAuth — dán vào Tab Ẩn danh để thêm tài khoản phụ.",
+          text: "Đã chép link — mở Tab Ẩn danh để đăng nhập tài khoản khác.",
           isError: false,
         };
         renderApp();
@@ -1073,585 +854,407 @@ function renderPendingLoginCallout(card: HTMLElement): void {
     btns.appendChild(copyBtn);
 
     if (uiState.canOpenLinks) {
-      const openBtn = createEl("button", "btn btn-sm btn-primary", "Mở link");
+      const openBtn = el("button", "btn btn-primary", "Mở");
       openBtn.addEventListener("click", () => {
         void app.openLink({ url: info.verificationUrl! });
       });
       btns.appendChild(openBtn);
     }
   }
-  const doneBtn = createEl("button", "btn btn-sm btn-ghost", "Đã xong, làm mới");
+  const doneBtn = el("button", "btn btn-ghost", "Xong");
   doneBtn.addEventListener("click", () => {
     uiState.pendingLogin = null;
-    void runAction("codex_accounts_status", { verify_live: false }, "Đã cập nhật trạng thái.");
+    void runAction("codex_accounts_status", { verify_live: false });
   });
   btns.appendChild(doneBtn);
   callout.appendChild(btns);
-  card.appendChild(callout);
+  container.appendChild(callout);
 }
 
 function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
-  const card = createEl("section", "panel-card");
+  const card = el("section", "surface flush");
 
   if (uiState.viewProvider === "codex") {
-    const head = createEl("div", "field-header");
-    head.append(
-      createEl("span", "field-label", "Dàn tài khoản OpenAI ChatGPT Codex"),
-      createEl("span", "field-hint", "Cô lập theo CODEX_HOME")
-    );
-    card.appendChild(head);
-
-    const rows = createEl("div", "account-rows");
     for (const acc of snapshot.accounts) {
-      const tone = getCodexAccountTone(acc);
-      const row = createEl("div", acc.isActivePrimary ? "acc-row is-primary" : "acc-row");
-      const top = createEl("div", "acc-row-top");
-      const idGroup = createEl("div", "acc-id");
-      idGroup.append(
-        createEl("span", tone.dotClass),
-        createEl("span", "acc-name mono", acc.alias),
-        createEl("span", tone.tagClass, tone.label)
-      );
-      if (acc.isActivePrimary) idGroup.appendChild(createEl("span", "tag ok", "Đang dùng"));
-      top.append(idGroup, createEl("span", "field-hint", acc.label));
-      row.appendChild(top);
+      const tone = codexTone(acc);
+      const row = el("div", "list-row");
 
-      const cachePct = calcCacheRate(acc.tokenUsage);
-      const stats = createEl("div", "acc-stats tabular");
-      stats.append(
-        createEl("span", undefined, `${acc.totalCalls} lượt`),
-        createEl(
-          "span",
-          "mono",
-          `${formatCompactNum(acc.tokenUsage.inputTokens)} in (${cachePct}%) · ${formatCompactNum(acc.tokenUsage.outputTokens)} out`
-        )
-      );
-      if (acc.liveProbeDetail || acc.lastErrorSummary) {
-        stats.appendChild(createEl("span", undefined, acc.liveProbeDetail ?? acc.lastErrorSummary ?? ""));
+      const left = el("div", "list-left");
+      const titleLine = el("div", "list-title-line");
+      titleLine.append(el("span", tone.dot), el("span", "list-name", acc.alias));
+      if (acc.isActivePrimary) {
+        titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
+      } else if (!acc.hasAuthFile || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
+        titleLine.appendChild(el("span", tone.badge, tone.label));
       }
-      row.appendChild(stats);
+      left.appendChild(titleLine);
 
-      const actions = createEl("div", "acc-actions");
-      const modelSel = createEl("select", "acc-model-select");
-      modelSel.disabled = uiState.isBusy;
-      const defOpt = document.createElement("option");
-      defOpt.value = "__default__";
-      defOpt.textContent = "Model: mặc định";
-      modelSel.appendChild(defOpt);
-      for (const m of snapshot.availableModels) {
-        const opt = document.createElement("option");
-        opt.value = m.slug;
-        opt.textContent = m.displayName;
-        modelSel.appendChild(opt);
-      }
-      modelSel.value = acc.preferredModel ?? "__default__";
-      modelSel.addEventListener("change", () => {
-        void runAction(
-          "codex_account_manage",
-          { action: "set_default_model", alias: acc.alias, model: modelSel.value },
-          `Đã cập nhật model cho '${acc.alias}'.`
-        );
-      });
-      actions.appendChild(modelSel);
+      const detailParts: string[] = [
+        `${acc.totalCalls} lượt`,
+        `${fmtNum(acc.tokenUsage.inputTokens)} in · ${fmtNum(acc.tokenUsage.outputTokens)} out`,
+      ];
+      if (acc.liveProbeDetail) detailParts.push(acc.liveProbeDetail);
+      else if (acc.lastErrorSummary) detailParts.push(acc.lastErrorSummary);
+      left.appendChild(el("span", "list-sub num", detailParts.join(" · ")));
+      row.appendChild(left);
 
-      const btns = createEl("div", "acc-btn-group");
-      if (!acc.isActivePrimary) {
-        const useBtn = createEl("button", "btn btn-sm btn-primary", "Chọn dùng");
-        useBtn.disabled = uiState.isBusy;
-        useBtn.addEventListener("click", () => {
-          void runAction(
-            "codex_account_manage",
-            { action: "set_active", alias: acc.alias },
-            `Đã chọn '${acc.alias}'.`
-          );
+      const actions = el("div", "list-actions");
+      const needsLogin = !acc.hasAuthFile || acc.isAuthExpired;
+
+      if (needsLogin) {
+        const loginBtn = el("button", "btn btn-primary", "Đăng nhập");
+        loginBtn.disabled = uiState.isBusy;
+        loginBtn.addEventListener("click", () => {
+          void runAction("codex_account_manage", { action: "login_browser", alias: acc.alias });
         });
-        btns.appendChild(useBtn);
+        actions.appendChild(loginBtn);
+      } else {
+        if (!acc.isActivePrimary) {
+          const useBtn = el("button", "btn btn-soft", "Dùng");
+          useBtn.disabled = uiState.isBusy;
+          useBtn.addEventListener("click", () => {
+            void runAction("codex_account_manage", { action: "set_active", alias: acc.alias });
+          });
+          actions.appendChild(useBtn);
+        }
+        const reloginBtn = el("button", "btn btn-ghost", "Đăng nhập lại");
+        reloginBtn.disabled = uiState.isBusy;
+        reloginBtn.addEventListener("click", () => {
+          void runAction("codex_account_manage", { action: "login_browser", alias: acc.alias });
+        });
+        actions.appendChild(reloginBtn);
       }
-      const loginBtn = createEl("button", "btn btn-sm", "Đăng nhập");
-      loginBtn.disabled = uiState.isBusy;
-      loginBtn.addEventListener("click", () => {
-        void runAction("codex_account_manage", { action: "login_browser", alias: acc.alias });
-      });
-      btns.appendChild(loginBtn);
 
-      if (acc.isInCooldown || acc.isAuthExpired) {
-        const clearBtn = createEl("button", "btn btn-sm", "Gỡ nghỉ");
+      if (acc.isInCooldown) {
+        const clearBtn = el("button", "btn btn-ghost", "Mở lại");
         clearBtn.disabled = uiState.isBusy;
         clearBtn.addEventListener("click", () => {
-          void runAction(
-            "codex_account_manage",
-            { action: "clear_cooldown", alias: acc.alias },
-            `Đã gỡ tạm nghỉ cho '${acc.alias}'.`
-          );
+          void runAction("codex_account_manage", { action: "clear_cooldown", alias: acc.alias });
         });
-        btns.appendChild(clearBtn);
+        actions.appendChild(clearBtn);
       }
 
-      const toggleBtn = createEl("button", "btn btn-sm btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
+      const toggleBtn = el("button", "btn btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
       toggleBtn.disabled = uiState.isBusy;
       toggleBtn.addEventListener("click", () => {
-        void runAction(
-          "codex_account_manage",
-          { action: "toggle_account", alias: acc.alias, enabled: !acc.isEnabled },
-          `Đã ${acc.isEnabled ? "tắt" : "bật"} '${acc.alias}'.`
-        );
+        void runAction("codex_account_manage", {
+          action: "toggle_account",
+          alias: acc.alias,
+          enabled: !acc.isEnabled,
+        });
       });
-      btns.appendChild(toggleBtn);
+      actions.appendChild(toggleBtn);
 
       if (acc.alias !== "default") {
-        const rmBtn = createEl("button", "btn btn-sm btn-ghost btn-danger-text", "Gỡ");
+        const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
         rmBtn.disabled = uiState.isBusy;
         rmBtn.addEventListener("click", () => {
-          void runAction(
-            "codex_account_manage",
-            { action: "remove_account", alias: acc.alias },
-            `Đã gỡ '${acc.alias}'.`
-          );
+          void runAction("codex_account_manage", { action: "remove_account", alias: acc.alias });
         });
-        btns.appendChild(rmBtn);
+        actions.appendChild(rmBtn);
       }
-      actions.appendChild(btns);
-      row.appendChild(actions);
-      rows.appendChild(row);
-    }
-    card.appendChild(rows);
 
-    const nextAlias = suggestNextAlias(
+      row.appendChild(actions);
+      card.appendChild(row);
+    }
+
+    const suggested = nextAlias(
       snapshot.accounts.map((a) => a.alias),
       "acc"
     );
     if (!uiState.isAddOpen) {
-      const openAddBtn = createEl("button", "btn");
-      openAddBtn.append(
-        createSvgIcon(ICON_PATHS.plus, 14),
-        document.createTextNode(`Thêm tài khoản Codex (${nextAlias})`)
-      );
-      openAddBtn.addEventListener("click", () => {
+      const addRow = el("button", "list-footer-btn");
+      addRow.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm tài khoản"));
+      addRow.addEventListener("click", () => {
         uiState.isAddOpen = true;
         renderApp();
       });
-      card.appendChild(openAddBtn);
+      card.appendChild(addRow);
     } else {
-      const addBox = createEl("div", "add-box");
-      const boxHead = createEl("div", "field-header");
-      boxHead.appendChild(createEl("span", "field-label", "Thêm tài khoản ChatGPT phụ"));
-      const closeBtn = createEl("button", "btn btn-ghost btn-sm", "Đóng");
+      const form = el("div", "add-form");
+      const head = el("div", "row-head");
+      head.appendChild(el("span", "label", "Tài khoản mới"));
+      const closeBtn = el("button", "btn btn-ghost", "Đóng");
       closeBtn.addEventListener("click", () => {
         uiState.isAddOpen = false;
         renderApp();
       });
-      boxHead.appendChild(closeBtn);
-      addBox.appendChild(boxHead);
+      head.appendChild(closeBtn);
+      form.appendChild(head);
 
-      const grid = createEl("div", "form-2col");
-      const aliasInput = createEl("input", "input-ctrl");
-      aliasInput.value = nextAlias;
-      aliasInput.placeholder = "Mã acc (vd: acc-2)";
-      const labelInput = createEl("input", "input-ctrl");
-      labelInput.placeholder = "Ghi chú (vd: Business 2)";
-      grid.append(aliasInput, labelInput);
-      addBox.appendChild(grid);
+      const aliasInput = el("input", "input");
+      aliasInput.value = suggested;
+      aliasInput.placeholder = "Tên tài khoản (vd: acc-2)";
+      form.appendChild(aliasInput);
 
-      const btnGroup = createEl("div", "acc-btn-group");
-      const bBtn = createEl("button", "btn btn-primary", "Trình duyệt (Business)");
+      const btns = el("div", "list-actions");
+      const bBtn = el("button", "btn btn-primary", "Trình duyệt (Business)");
       bBtn.disabled = uiState.isBusy;
       bBtn.addEventListener("click", () => {
-        if (!aliasInput.value.trim()) return;
-        void runAction("codex_account_manage", {
-          action: "login_browser",
-          alias: aliasInput.value.trim(),
-          label: labelInput.value.trim() || undefined,
-        });
+        const v = aliasInput.value.trim();
+        if (!v) return;
+        uiState.isAddOpen = false;
+        void runAction("codex_account_manage", { action: "login_browser", alias: v });
       });
-      const dBtn = createEl("button", "btn", "Mã thiết bị (Plus)");
+      const dBtn = el("button", "btn", "Mã thiết bị (Plus)");
       dBtn.disabled = uiState.isBusy;
       dBtn.addEventListener("click", () => {
-        if (!aliasInput.value.trim()) return;
-        void runAction("codex_account_manage", {
-          action: "login_device",
-          alias: aliasInput.value.trim(),
-          label: labelInput.value.trim() || undefined,
-        });
+        const v = aliasInput.value.trim();
+        if (!v) return;
+        uiState.isAddOpen = false;
+        void runAction("codex_account_manage", { action: "login_device", alias: v });
       });
-      btnGroup.append(bBtn, dBtn);
-      addBox.appendChild(btnGroup);
-      card.appendChild(addBox);
+      btns.append(bBtn, dBtn);
+      form.appendChild(btns);
+      card.appendChild(form);
     }
 
-    renderPendingLoginCallout(card);
+    renderLoginCallout(card);
     return card;
   }
 
   if (uiState.viewProvider === "claude") {
     const claude = snapshot.claude!;
-    const head = createEl("div", "field-header");
-    head.append(
-      createEl("span", "field-label", "Dàn tài khoản Anthropic Claude Code"),
-      createEl("span", "field-hint", "Cô lập theo CLAUDE_CONFIG_DIR")
-    );
-    card.appendChild(head);
-
-    const rows = createEl("div", "account-rows");
     for (const acc of claude.accounts) {
-      const tone = getClaudeAccountTone(acc);
-      const row = createEl("div", acc.isActivePrimary ? "acc-row is-primary" : "acc-row");
-      const top = createEl("div", "acc-row-top");
-      const idGroup = createEl("div", "acc-id");
-      idGroup.append(
-        createEl("span", tone.dotClass),
-        createEl("span", "acc-name mono", acc.alias),
-        createEl("span", tone.tagClass, tone.label)
-      );
-      if (acc.isActivePrimary) idGroup.appendChild(createEl("span", "tag ok", "Đang dùng"));
-      top.append(idGroup, createEl("span", "field-hint", acc.label));
-      row.appendChild(top);
+      const tone = claudeTone(acc);
+      const row = el("div", "list-row");
 
-      const stats = createEl("div", "acc-stats tabular");
-      stats.append(
-        createEl("span", undefined, `${acc.totalCalls} lượt`),
-        createEl(
-          "span",
-          "mono",
-          `${formatCompactNum(acc.tokenUsage.inputTokens)} in · ${formatCompactNum(acc.tokenUsage.outputTokens)} out`
-        )
-      );
-      if (acc.totalCostUsd > 0) {
-        stats.appendChild(createEl("span", "mono", `$${acc.totalCostUsd.toFixed(4)}`));
+      const left = el("div", "list-left");
+      const titleLine = el("div", "list-title-line");
+      titleLine.append(el("span", tone.dot), el("span", "list-name", acc.alias));
+      if (acc.isActivePrimary) {
+        titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
+      } else if (!acc.hasAuthState || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
+        titleLine.appendChild(el("span", tone.badge, tone.label));
       }
-      if (acc.liveProbeDetail || acc.lastErrorSummary) {
-        stats.appendChild(createEl("span", undefined, acc.liveProbeDetail ?? acc.lastErrorSummary ?? ""));
-      }
-      row.appendChild(stats);
+      left.appendChild(titleLine);
 
-      const actions = createEl("div", "acc-actions");
-      const modelSel = createEl("select", "acc-model-select");
-      modelSel.disabled = uiState.isBusy;
-      const defOpt = document.createElement("option");
-      defOpt.value = "__default__";
-      defOpt.textContent = "Model: mặc định";
-      modelSel.appendChild(defOpt);
-      for (const m of claude.availableModels) {
-        const opt = document.createElement("option");
-        opt.value = m.slug;
-        opt.textContent = m.displayName;
-        modelSel.appendChild(opt);
-      }
-      modelSel.value = acc.preferredModel ?? "__default__";
-      modelSel.addEventListener("change", () => {
-        void runAction(
-          "claude_account_manage",
-          { action: "set_default_model", alias: acc.alias, model: modelSel.value },
-          `Đã cập nhật model cho Claude '${acc.alias}'.`
-        );
-      });
-      actions.appendChild(modelSel);
+      const parts = [
+        `${acc.totalCalls} lượt`,
+        `${fmtNum(acc.tokenUsage.inputTokens)} in · ${fmtNum(acc.tokenUsage.outputTokens)} out`,
+      ];
+      if (acc.totalCostUsd > 0) parts.push(`$${acc.totalCostUsd.toFixed(4)}`);
+      if (acc.liveProbeDetail) parts.push(acc.liveProbeDetail);
+      else if (acc.lastErrorSummary) parts.push(acc.lastErrorSummary);
+      left.appendChild(el("span", "list-sub num", parts.join(" · ")));
+      row.appendChild(left);
 
-      const btns = createEl("div", "acc-btn-group");
-      if (!acc.isActivePrimary) {
-        const useBtn = createEl("button", "btn btn-sm btn-primary", "Chọn dùng");
+      const actions = el("div", "list-actions");
+      if (!acc.hasAuthState || acc.isAuthExpired) {
+        const loginBtn = el("button", "btn btn-primary", "Đăng nhập");
+        loginBtn.disabled = uiState.isBusy || !claude.binary;
+        loginBtn.addEventListener("click", () => {
+          void runAction("claude_account_manage", { action: "login_browser", alias: acc.alias });
+        });
+        actions.appendChild(loginBtn);
+      } else if (!acc.isActivePrimary) {
+        const useBtn = el("button", "btn btn-soft", "Dùng");
         useBtn.disabled = uiState.isBusy;
         useBtn.addEventListener("click", () => {
-          void runAction(
-            "claude_account_manage",
-            { action: "set_active", alias: acc.alias },
-            `Đã chọn Claude '${acc.alias}'.`
-          );
+          void runAction("claude_account_manage", { action: "set_active", alias: acc.alias });
         });
-        btns.appendChild(useBtn);
-      }
-      const loginBtn = createEl("button", "btn btn-sm", "Đăng nhập");
-      loginBtn.disabled = uiState.isBusy || !claude.binary;
-      loginBtn.addEventListener("click", () => {
-        void runAction("claude_account_manage", { action: "login_browser", alias: acc.alias });
-      });
-      btns.appendChild(loginBtn);
-
-      if (acc.isInCooldown || acc.isAuthExpired) {
-        const clearBtn = createEl("button", "btn btn-sm", "Gỡ nghỉ");
-        clearBtn.disabled = uiState.isBusy;
-        clearBtn.addEventListener("click", () => {
-          void runAction(
-            "claude_account_manage",
-            { action: "clear_cooldown", alias: acc.alias },
-            `Đã gỡ tạm nghỉ Claude '${acc.alias}'.`
-          );
-        });
-        btns.appendChild(clearBtn);
+        actions.appendChild(useBtn);
       }
 
-      const toggleBtn = createEl("button", "btn btn-sm btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
+      const toggleBtn = el("button", "btn btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
       toggleBtn.disabled = uiState.isBusy;
       toggleBtn.addEventListener("click", () => {
-        void runAction(
-          "claude_account_manage",
-          { action: "toggle_account", alias: acc.alias, enabled: !acc.isEnabled },
-          `Đã ${acc.isEnabled ? "tắt" : "bật"} Claude '${acc.alias}'.`
-        );
+        void runAction("claude_account_manage", {
+          action: "toggle_account",
+          alias: acc.alias,
+          enabled: !acc.isEnabled,
+        });
       });
-      btns.appendChild(toggleBtn);
+      actions.appendChild(toggleBtn);
 
       if (acc.alias !== "default") {
-        const rmBtn = createEl("button", "btn btn-sm btn-ghost btn-danger-text", "Gỡ");
+        const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
         rmBtn.disabled = uiState.isBusy;
         rmBtn.addEventListener("click", () => {
-          void runAction(
-            "claude_account_manage",
-            { action: "remove_account", alias: acc.alias },
-            `Đã gỡ Claude '${acc.alias}'.`
-          );
+          void runAction("claude_account_manage", { action: "remove_account", alias: acc.alias });
         });
-        btns.appendChild(rmBtn);
+        actions.appendChild(rmBtn);
       }
-      actions.appendChild(btns);
-      row.appendChild(actions);
-      rows.appendChild(row);
-    }
-    card.appendChild(rows);
 
-    const nextClaude = suggestNextAlias(
+      row.appendChild(actions);
+      card.appendChild(row);
+    }
+
+    const suggested = nextAlias(
       claude.accounts.map((a) => a.alias),
       "claude"
     );
     if (!uiState.isAddOpen) {
-      const addBtn = createEl("button", "btn");
-      addBtn.append(
-        createSvgIcon(ICON_PATHS.plus, 14),
-        document.createTextNode(`Thêm tài khoản Claude (${nextClaude})`)
-      );
-      addBtn.addEventListener("click", () => {
+      const addRow = el("button", "list-footer-btn");
+      addRow.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm tài khoản Claude"));
+      addRow.addEventListener("click", () => {
         uiState.isAddOpen = true;
         renderApp();
       });
-      card.appendChild(addBtn);
+      card.appendChild(addRow);
     } else {
-      const addBox = createEl("div", "add-box");
-      const boxHead = createEl("div", "field-header");
-      boxHead.appendChild(createEl("span", "field-label", "Thêm tài khoản Claude phụ"));
-      const closeBtn = createEl("button", "btn btn-ghost btn-sm", "Đóng");
+      const form = el("div", "add-form");
+      const head = el("div", "row-head");
+      head.appendChild(el("span", "label", "Tài khoản Claude mới"));
+      const closeBtn = el("button", "btn btn-ghost", "Đóng");
       closeBtn.addEventListener("click", () => {
         uiState.isAddOpen = false;
         renderApp();
       });
-      boxHead.appendChild(closeBtn);
-      addBox.appendChild(boxHead);
+      head.appendChild(closeBtn);
+      form.appendChild(head);
 
-      const grid = createEl("div", "form-2col");
-      const aliasInput = createEl("input", "input-ctrl");
-      aliasInput.value = nextClaude;
-      const labelInput = createEl("input", "input-ctrl");
-      labelInput.placeholder = "Ghi chú (vd: Claude Pro 2)";
-      grid.append(aliasInput, labelInput);
-      addBox.appendChild(grid);
+      const aliasInput = el("input", "input");
+      aliasInput.value = suggested;
+      form.appendChild(aliasInput);
 
-      const loginNewBtn = createEl("button", "btn btn-primary", "Mở claude auth login");
-      loginNewBtn.disabled = uiState.isBusy || !claude.binary;
-      loginNewBtn.addEventListener("click", () => {
-        if (!aliasInput.value.trim()) return;
-        void runAction("claude_account_manage", {
-          action: "login_browser",
-          alias: aliasInput.value.trim(),
-          label: labelInput.value.trim() || undefined,
-        });
+      const loginNew = el("button", "btn btn-primary", "Đăng nhập Claude");
+      loginNew.disabled = uiState.isBusy || !claude.binary;
+      loginNew.addEventListener("click", () => {
+        const v = aliasInput.value.trim();
+        if (!v) return;
+        uiState.isAddOpen = false;
+        void runAction("claude_account_manage", { action: "login_browser", alias: v });
       });
-      addBox.appendChild(loginNewBtn);
-      card.appendChild(addBox);
+      form.appendChild(loginNew);
+      card.appendChild(form);
     }
 
-    renderPendingLoginCallout(card);
+    renderLoginCallout(card);
     return card;
   }
 
-  // OpenAI-Compatible Profiles Management
+  // OpenAI-Compatible API Profiles
   const compat = snapshot.openaiCompat!;
-  const head = createEl("div", "field-header");
-  head.append(
-    createEl("span", "field-label", "OpenAI-Compatible API & Local LLM"),
-    createEl("span", "field-hint", "Key lưu cục bộ (khuyên dùng biến môi trường)")
-  );
-  card.appendChild(head);
+  for (const p of compat.profiles) {
+    const tone = compatTone(p);
+    const row = el("div", "list-row");
 
-  if (compat.profiles.length > 0) {
-    const rows = createEl("div", "account-rows");
-    for (const p of compat.profiles) {
-      const tone = getCompatProfileTone(p);
-      const row = createEl("div", p.isActive ? "acc-row is-primary" : "acc-row");
-      const top = createEl("div", "acc-row-top");
-      const idGroup = createEl("div", "acc-id");
-      idGroup.append(
-        createEl("span", tone.dotClass),
-        createEl("span", "acc-name", p.name),
-        createEl("span", tone.tagClass, tone.label)
-      );
-      if (p.isActive) idGroup.appendChild(createEl("span", "tag ok", "Đang dùng"));
-      top.append(idGroup, createEl("span", "field-hint mono", p.defaultModel));
-      row.appendChild(top);
+    const left = el("div", "list-left");
+    const titleLine = el("div", "list-title-line");
+    titleLine.append(el("span", tone.dot), el("span", "list-name", p.name));
+    if (p.isActive) titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
+    else titleLine.appendChild(el("span", tone.badge, tone.label));
+    left.appendChild(titleLine);
 
-      const stats = createEl("div", "acc-stats tabular");
-      stats.append(
-        createEl("span", "mono", p.baseUrl),
-        createEl(
-          "span",
-          "mono",
-          p.apiKeyMasked
-            ? `Key: ${p.apiKeyMasked} (${p.apiKeySource})`
-            : p.apiKeyEnvVar
-              ? `Env: ${p.apiKeyEnvVar}`
-              : "Không cần key"
-        )
-      );
-      if (p.liveProbeDetail || p.lastErrorSummary) {
-        stats.appendChild(createEl("span", undefined, p.liveProbeDetail ?? p.lastErrorSummary ?? ""));
-      }
-      row.appendChild(stats);
+    const keyPart = p.apiKeyMasked
+      ? p.apiKeyMasked
+      : p.apiKeyEnvVar
+        ? p.apiKeyEnvVar
+        : "Local";
+    const subParts = [p.defaultModel, keyPart];
+    if (p.liveProbeDetail) subParts.push(p.liveProbeDetail);
+    left.appendChild(el("span", "list-sub num", subParts.join(" · ")));
+    row.appendChild(left);
 
-      const actions = createEl("div", "acc-actions");
-      actions.appendChild(
-        createEl(
-          "span",
-          "field-hint mono",
-          `${p.totalCalls} lượt · ${formatCompactNum(p.tokenUsage.inputTokens)} in · ${formatCompactNum(p.tokenUsage.outputTokens)} out`
-        )
-      );
-      const btns = createEl("div", "acc-btn-group");
-      if (!p.isActive) {
-        const useBtn = createEl("button", "btn btn-sm btn-primary", "Chọn dùng");
-        useBtn.disabled = uiState.isBusy;
-        useBtn.addEventListener("click", () => {
-          void runAction(
-            "provider_manage",
-            { action: "set_active_profile", profile_id: p.id },
-            `Đã chọn '${p.name}'.`
-          );
-        });
-        btns.appendChild(useBtn);
-      }
-      const probeBtn = createEl("button", "btn btn-sm", "Test");
-      probeBtn.disabled = uiState.isBusy;
-      probeBtn.addEventListener("click", () => {
-        void runAction(
-          "provider_manage",
-          { action: "probe_profile", profile_id: p.id },
-          `Đã kiểm tra kết nối '${p.name}'.`
-        );
+    const actions = el("div", "list-actions");
+    if (!p.isActive) {
+      const useBtn = el("button", "btn btn-soft", "Dùng");
+      useBtn.disabled = uiState.isBusy;
+      useBtn.addEventListener("click", () => {
+        void runAction("provider_manage", { action: "set_active_profile", profile_id: p.id });
       });
-      btns.appendChild(probeBtn);
-
-      const rmBtn = createEl("button", "btn btn-sm btn-ghost btn-danger-text", "Xóa");
-      rmBtn.disabled = uiState.isBusy;
-      rmBtn.addEventListener("click", () => {
-        void runAction(
-          "provider_manage",
-          { action: "remove_profile", profile_id: p.id },
-          `Đã xóa '${p.name}'.`
-        );
-      });
-      btns.appendChild(rmBtn);
-      actions.appendChild(btns);
-      row.appendChild(actions);
-      rows.appendChild(row);
+      actions.appendChild(useBtn);
     }
-    card.appendChild(rows);
+    const testBtn = el("button", "btn btn-ghost", "Test");
+    testBtn.disabled = uiState.isBusy;
+    testBtn.addEventListener("click", () => {
+      void runAction("provider_manage", { action: "probe_profile", profile_id: p.id });
+    });
+    const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
+    rmBtn.disabled = uiState.isBusy;
+    rmBtn.addEventListener("click", () => {
+      void runAction("provider_manage", { action: "remove_profile", profile_id: p.id });
+    });
+    actions.append(testBtn, rmBtn);
+    row.appendChild(actions);
+    card.appendChild(row);
   }
 
-  // Add / Update API profile box with 1-click presets
   if (!uiState.isAddOpen && compat.profiles.length > 0) {
-    const openBtn = createEl("button", "btn");
-    openBtn.append(
-      createSvgIcon(ICON_PATHS.plus, 14),
-      document.createTextNode("Thêm DeepSeek / OpenRouter / Groq / Ollama")
-    );
-    openBtn.addEventListener("click", () => {
+    const addRow = el("button", "list-footer-btn");
+    addRow.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm API"));
+    addRow.addEventListener("click", () => {
       uiState.isAddOpen = true;
       renderApp();
     });
-    card.appendChild(openBtn);
+    card.appendChild(addRow);
   } else {
-    const addBox = createEl("div", "add-box");
-    const boxHead = createEl("div", "field-header");
-    boxHead.appendChild(createEl("span", "field-label", "Thêm nhanh theo mẫu có sẵn"));
+    const form = el("div", "add-form");
+    const head = el("div", "row-head");
+    head.appendChild(el("span", "label", "Thêm kết nối API"));
     if (compat.profiles.length > 0) {
-      const closeBtn = createEl("button", "btn btn-ghost btn-sm", "Đóng");
+      const closeBtn = el("button", "btn btn-ghost", "Đóng");
       closeBtn.addEventListener("click", () => {
         uiState.isAddOpen = false;
         renderApp();
       });
-      boxHead.appendChild(closeBtn);
+      head.appendChild(closeBtn);
     }
-    addBox.appendChild(boxHead);
+    form.appendChild(head);
 
-    const presetRow = createEl("div", "preset-row");
+    const presets = el("div", "quick-row");
     for (const pr of compat.presets) {
-      const pBtn = createEl(
+      const b = el(
         "button",
-        uiState.compatDraft.preset === pr.id ? "choice-btn active" : "choice-btn",
+        uiState.compatDraft.preset === pr.id ? "pill-btn active" : "pill-btn",
         pr.name
       );
-      pBtn.addEventListener("click", () => {
-        applyPresetToDraft(pr);
+      b.addEventListener("click", () => {
+        applyPreset(pr);
         renderApp();
       });
-      presetRow.appendChild(pBtn);
+      presets.appendChild(b);
     }
-    addBox.appendChild(presetRow);
+    form.appendChild(presets);
 
-    const row1 = createEl("div", "form-2col");
-    const idInput = createEl("input", "input-ctrl mono");
-    idInput.value = uiState.compatDraft.id;
-    idInput.placeholder = "Mã profile (vd: deepseek)";
-    idInput.addEventListener("input", () => {
-      uiState.compatDraft.id = idInput.value;
+    const g1 = el("div", "grid-2");
+    const idIn = el("input", "input mono");
+    idIn.value = uiState.compatDraft.id;
+    idIn.placeholder = "Mã (vd: deepseek)";
+    idIn.addEventListener("input", () => {
+      uiState.compatDraft.id = idIn.value;
     });
-    const nameInput = createEl("input", "input-ctrl");
-    nameInput.value = uiState.compatDraft.name;
-    nameInput.placeholder = "Tên hiển thị";
-    nameInput.addEventListener("input", () => {
-      uiState.compatDraft.name = nameInput.value;
+    const modelIn = el("input", "input mono");
+    modelIn.value = uiState.compatDraft.defaultModel;
+    modelIn.placeholder = "Model";
+    modelIn.addEventListener("input", () => {
+      uiState.compatDraft.defaultModel = modelIn.value;
     });
-    row1.append(idInput, nameInput);
-    addBox.appendChild(row1);
+    g1.append(idIn, modelIn);
+    form.appendChild(g1);
 
-    const urlInput = createEl("input", "input-ctrl mono");
-    urlInput.value = uiState.compatDraft.baseUrl;
-    urlInput.placeholder = "https://api.deepseek.com/v1 (hoặc http://127.0.0.1:11434/v1)";
-    urlInput.addEventListener("input", () => {
-      uiState.compatDraft.baseUrl = urlInput.value;
+    const urlIn = el("input", "input mono");
+    urlIn.value = uiState.compatDraft.baseUrl;
+    urlIn.placeholder = "https://api.deepseek.com/v1";
+    urlIn.addEventListener("input", () => {
+      uiState.compatDraft.baseUrl = urlIn.value;
     });
-    addBox.appendChild(urlInput);
+    form.appendChild(urlIn);
 
-    const row2 = createEl("div", "form-2col");
-    const modelInput = createEl("input", "input-ctrl mono");
-    modelInput.value = uiState.compatDraft.defaultModel;
-    modelInput.placeholder = "Mã model (vd: deepseek-reasoner)";
-    modelInput.addEventListener("input", () => {
-      uiState.compatDraft.defaultModel = modelInput.value;
+    const g2 = el("div", "grid-2");
+    const keyIn = el("input", "input mono");
+    keyIn.type = "password";
+    keyIn.value = uiState.compatDraft.apiKey;
+    keyIn.placeholder = "API Key (tùy chọn)";
+    keyIn.addEventListener("input", () => {
+      uiState.compatDraft.apiKey = keyIn.value;
     });
-    const envInput = createEl("input", "input-ctrl mono");
-    envInput.value = uiState.compatDraft.apiKeyEnvVar;
-    envInput.placeholder = "Biến môi trường (vd: DEEPSEEK_API_KEY)";
-    envInput.addEventListener("input", () => {
-      uiState.compatDraft.apiKeyEnvVar = envInput.value;
+    const envIn = el("input", "input mono");
+    envIn.value = uiState.compatDraft.apiKeyEnvVar;
+    envIn.placeholder = "Biến ENV (vd: DEEPSEEK_API_KEY)";
+    envIn.addEventListener("input", () => {
+      uiState.compatDraft.apiKeyEnvVar = envIn.value;
     });
-    row2.append(modelInput, envInput);
-    addBox.appendChild(row2);
+    g2.append(keyIn, envIn);
+    form.appendChild(g2);
 
-    const keyInput = createEl("input", "input-ctrl mono");
-    keyInput.type = "password";
-    keyInput.value = uiState.compatDraft.apiKey;
-    keyInput.placeholder = "API Key (bỏ trống nếu dùng biến môi trường hoặc Ollama local)";
-    keyInput.addEventListener("input", () => {
-      uiState.compatDraft.apiKey = keyInput.value;
-    });
-    addBox.appendChild(keyInput);
-
-    const saveBtn = createEl("button", "btn btn-primary", "Lưu cấu hình API");
+    const saveBtn = el("button", "btn btn-primary", "Lưu kết nối");
     saveBtn.disabled = uiState.isBusy;
     saveBtn.addEventListener("click", () => {
       const d = uiState.compatDraft;
       if (!d.id.trim() || !d.baseUrl.trim() || !d.defaultModel.trim()) {
-        uiState.banner = {
-          text: "Cần nhập đủ Mã profile, Base URL và Model mặc định.",
-          isError: true,
-        };
+        uiState.banner = { text: "Cần nhập Mã, URL và Model.", isError: true };
         renderApp();
         return;
       }
@@ -1669,7 +1272,7 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
           api_key_env_var: d.apiKeyEnvVar.trim() || undefined,
           set_active: true,
         },
-        `Đã lưu cấu hình API '${d.name || d.id}'.`
+        `Đã lưu ${d.name || d.id}.`
       ).then((ok) => {
         if (ok) {
           uiState.compatDraft.apiKey = "";
@@ -1678,90 +1281,70 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
         }
       });
     });
-    addBox.appendChild(saveBtn);
-    card.appendChild(addBox);
+    form.appendChild(saveBtn);
+    card.appendChild(form);
   }
 
   return card;
 }
 
-function applyPresetToDraft(preset: OpenAiCompatPreset): void {
+function applyPreset(pr: OpenAiCompatPreset): void {
   uiState.compatDraft = {
-    id: preset.id === "custom" ? "custom-api" : preset.id,
-    name: preset.name,
-    preset: preset.id,
-    baseUrl: preset.baseUrl,
-    defaultModel: preset.defaultModel,
+    id: pr.id === "custom" ? "custom-api" : pr.id,
+    name: pr.name,
+    preset: pr.id,
+    baseUrl: pr.baseUrl,
+    defaultModel: pr.defaultModel,
     apiKey: "",
-    apiKeyEnvVar: preset.envVarName ?? "",
+    apiKeyEnvVar: pr.envVarName ?? "",
   };
 }
 
 function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
-  const card = createEl("section", "panel-card");
-
-  const head = createEl("div", "field-header");
-  head.appendChild(createEl("span", "field-label", "Lịch sử tiêu thụ Token đa nhà cung cấp"));
-  const resetBtn = createEl("button", "btn btn-sm btn-ghost", "Đặt lại tất cả");
-  resetBtn.disabled = uiState.isBusy;
-  resetBtn.addEventListener("click", () => {
-    void runAction(
-      "provider_manage",
-      { action: "reset_stats" },
-      "Đã đặt lại toàn bộ bộ đếm token và lịch sử."
-    );
-  });
-  head.appendChild(resetBtn);
-  card.appendChild(head);
+  const card = el("section", "surface flush");
 
   if (snapshot.recentActivity.length === 0) {
-    card.appendChild(
-      createEl(
-        "div",
-        "empty-state",
-        "Chưa có lượt gọi nào. Bấm Kiểm tra ở góc trên hoặc gửi câu hỏi để ghi nhận token."
-      )
-    );
+    card.appendChild(el("div", "empty", "Chưa có lịch sử gọi."));
     return card;
   }
 
-  const list = createEl("div", "log-list");
-  for (const row of snapshot.recentActivity.slice(0, 15)) {
-    const item = createEl("div", "log-row");
-    const cachePct = calcCacheRate(row.usage);
-    const providerTag =
-      row.provider === "claude"
-        ? "claude"
-        : row.provider === "openai-compat"
-          ? "api"
-          : "codex";
+  for (const row of snapshot.recentActivity.slice(0, 12)) {
+    const item = el("div", "log-row num");
+    const tag =
+      row.provider === "claude" ? "claude" : row.provider === "openai-compat" ? "api" : "codex";
 
-    item.appendChild(createEl("span", "mono field-hint", formatClock(row.timestampUtc)));
+    item.appendChild(el("span", "muted", fmtClock(row.timestampUtc)));
 
-    const main = createEl("div", "log-main");
-    const costLabel =
-      typeof row.costUsd === "number" && row.costUsd > 0
-        ? ` · $${row.costUsd.toFixed(4)}`
-        : "";
+    const main = el("div", "list-left");
     main.append(
-      createEl("span", "log-title mono", `[${providerTag}] ${row.accountAlias} · ${row.model}`),
-      createEl(
+      el("span", "list-name", `${row.accountAlias} · ${row.model}`),
+      el(
         "span",
-        "log-sub mono",
-        `${formatCompactNum(row.usage.inputTokens)} in (${cachePct}% cache) · ${formatCompactNum(row.usage.outputTokens)} out${costLabel}`
+        "muted",
+        `${tag} · ${fmtNum(row.usage.inputTokens)} in · ${fmtNum(row.usage.outputTokens)} out${
+          typeof row.costUsd === "number" && row.costUsd > 0
+            ? ` · $${row.costUsd.toFixed(4)}`
+            : ""
+        }`
       )
     );
     item.appendChild(main);
 
-    const right = createEl("div", "log-right");
+    const right = el("div", "log-right");
     right.append(
-      createEl("span", "log-sub mono", `${(row.durationMs / 1000).toFixed(1)}s`),
-      createEl("span", row.status === "OK" ? "tag ok" : "tag err", row.status)
+      el("span", "muted", `${(row.durationMs / 1000).toFixed(1)}s`),
+      el("span", row.status === "OK" ? "badge ok" : "badge err", row.status)
     );
     item.appendChild(right);
-    list.appendChild(item);
+    card.appendChild(item);
   }
-  card.appendChild(list);
+
+  const clearRow = el("button", "list-footer-btn", "Xóa lịch sử");
+  clearRow.disabled = uiState.isBusy;
+  clearRow.addEventListener("click", () => {
+    void runAction("provider_manage", { action: "reset_stats" }, "Đã xóa bộ đếm.");
+  });
+  card.appendChild(clearRow);
   return card;
 }
 
@@ -1771,29 +1354,25 @@ function renderApp(): void {
   root.replaceChildren();
 
   if (uiState.banner) {
-    const bannerEl = createEl(
-      "div",
-      uiState.banner.isError ? "banner error" : "banner"
-    );
-    bannerEl.appendChild(createEl("span", undefined, uiState.banner.text));
-    const closeBtn = createEl("button", "btn btn-ghost btn-sm", "Đóng");
-    closeBtn.addEventListener("click", () => {
+    const b = el("div", uiState.banner.isError ? "banner error" : "banner");
+    b.appendChild(el("span", undefined, uiState.banner.text));
+    const x = el("button", "btn btn-ghost", "Đóng");
+    x.addEventListener("click", () => {
       uiState.banner = null;
       renderApp();
     });
-    bannerEl.appendChild(closeBtn);
-    root.appendChild(bannerEl);
+    b.appendChild(x);
+    root.appendChild(b);
   }
 
   if (!uiState.snapshot) {
-    root.appendChild(createEl("div", "loading-box", "Đang tải AI Model Bridge..."));
+    root.appendChild(el("div", "empty", "Đang tải..."));
     return;
   }
 
   root.appendChild(renderTopBar(uiState.snapshot));
-  root.appendChild(renderProviderBar(uiState.snapshot));
-  root.appendChild(renderOverviewCard(uiState.snapshot));
-  root.appendChild(renderNavTabs(uiState.snapshot));
+  root.appendChild(renderOverview(uiState.snapshot));
+  root.appendChild(renderTabs(uiState.snapshot));
 
   if (uiState.activeTab === "controls") {
     root.appendChild(renderControlsTab(uiState.snapshot));
@@ -1812,9 +1391,7 @@ app.ontoolresult = (result) => {
   const parsed = extractSnapshot(result);
   if (parsed) {
     uiState.snapshot = parsed;
-    if (parsed.activeProvider) {
-      uiState.viewProvider = parsed.activeProvider;
-    }
+    if (parsed.activeProvider) uiState.viewProvider = parsed.activeProvider;
     renderApp();
   }
 };
@@ -1827,9 +1404,9 @@ app.onhostcontextchanged = (ctx) => {
 async function initPanel(): Promise<void> {
   try {
     await app.connect();
-    const hostContext = app.getHostContext();
-    if (hostContext?.theme) applyDocumentTheme(hostContext.theme);
-    if (hostContext?.styles?.variables) applyHostStyleVariables(hostContext.styles.variables);
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities();
     uiState.canSendMessage = Boolean(caps?.message);
     uiState.canOpenLinks = Boolean(caps?.openLinks);
@@ -1841,7 +1418,7 @@ async function initPanel(): Promise<void> {
     }
   } catch (err: unknown) {
     uiState.banner = {
-      text: `Không kết nối được với Antigravity host: ${err instanceof Error ? err.message : String(err)}`,
+      text: `Không kết nối được host: ${err instanceof Error ? err.message : String(err)}`,
       isError: true,
     };
     renderApp();

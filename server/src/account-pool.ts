@@ -1015,6 +1015,8 @@ export class AccountPoolManager {
 
     const cliArgs = [
       ...(executableSpec.prefixArgs ?? []),
+      "-c",
+      'cli_auth_credentials_store="file"',
       ...(mode === "device" ? ["login", "--device-auth"] : ["login"]),
     ];
 
