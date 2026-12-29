@@ -843,6 +843,55 @@ export class AccountPoolManager {
     return state;
   }
 
+  public renameAccount(
+    rawAlias: string,
+    rawLabel: string
+  ): { state: PoolState; alias: string; label: string } {
+    const alias = AccountPoolManager.validateAlias(rawAlias);
+    const label = rawLabel.trim().slice(0, 64);
+    if (label.length === 0) {
+      throw new Error("Tên hiển thị không được để trống.");
+    }
+    const state = this.loadState();
+    const target = state.accounts.find((item) => item.alias === alias);
+    if (!target) {
+      throw new Error(`Tài khoản '${alias}' chưa tồn tại trong danh sách.`);
+    }
+    target.label = label;
+    this.saveState(state);
+    return { state, alias, label };
+  }
+
+  public peekNextAccountAlias(state: PoolState, nowUtc: Date = new Date()): string | null {
+    const enabled = state.accounts.filter((item) => item.isEnabled);
+    if (enabled.length === 0) {
+      return null;
+    }
+    if (state.strategy === "pinned") {
+      return (
+        enabled.find((item) => item.alias === state.activeAccount)?.alias ??
+        enabled[0]!.alias
+      );
+    }
+    const nowMs = nowUtc.getTime();
+    const ready = enabled.filter((item) => {
+      const hasAuth = AccountPoolManager.hasAuthFileOnDisk(item.codexHomePath);
+      const inCooldown = Boolean(
+        item.cooldownUntilUtc && Date.parse(item.cooldownUntilUtc) > nowMs
+      );
+      return hasAuth && !item.isAuthExpired && !inCooldown;
+    });
+    const pool = ready.length > 0 ? ready : enabled;
+    if (state.strategy === "round-robin") {
+      return pool[state.roundRobinCursor % pool.length]?.alias ?? null;
+    }
+    return (
+      pool.find((item) => item.alias === state.activeAccount)?.alias ??
+      pool[0]?.alias ??
+      null
+    );
+  }
+
   public toggleAccount(
     rawAlias: string,
     isEnabled: boolean
@@ -973,6 +1022,7 @@ export class AccountPoolManager {
       poolConfigFile: this.paths.poolFilePath,
       routingStrategy: state.strategy,
       activePrimaryAccount: state.activeAccount,
+      nextScheduledAccount: this.peekNextAccountAlias(state, nowUtc),
       defaultModel: state.defaultModel,
       defaultReasoningEffort: state.defaultReasoningEffort,
       cooldownMinutesOnRateLimit: state.cooldownMinutesOnRateLimit,

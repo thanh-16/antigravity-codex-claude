@@ -516,4 +516,50 @@ describe("Multi-Provider (Claude Code & OpenAI-Compatible) Security & Failover S
     assert.strictEqual(probe.status, "OK");
     assert.deepStrictEqual(probe.discoveredModels, ["deepseek-chat", "deepseek-reasoner"]);
   });
+
+  it("renames Codex & Claude accounts cleanly and peeks next round-robin account without mutating cursor", () => {
+    const root = createTempDir("rename-and-peek-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    const claudeHome = path.join(root, ".claude");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.mkdirSync(claudeHome, { recursive: true });
+
+    const codexPool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    const acc2 = codexPool.ensureAccountEntry("acc-2");
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"t":"1"}', "utf8");
+    fs.writeFileSync(path.join(acc2.codexHomePath, "auth.json"), '{"t":"2"}', "utf8");
+
+    const renamedCodex = codexPool.renameAccount("default", "Business Cty");
+    assert.strictEqual(renamedCodex.label, "Business Cty");
+    assert.throws(() => codexPool.renameAccount("default", "   "), /không được để trống/);
+    assert.throws(() => codexPool.renameAccount("ghost-acc", "Test"), /chưa tồn tại/);
+
+    codexPool.setStrategy("round-robin");
+    const snap1 = codexPool.buildPanelSnapshot(null);
+    const snap2 = codexPool.buildPanelSnapshot(null);
+    // Peeking must NOT advance roundRobinCursor
+    assert.strictEqual(snap1.nextScheduledAccount, "default");
+    assert.strictEqual(snap2.nextScheduledAccount, "default");
+    assert.strictEqual(snap1.accounts[0]?.label, "Business Cty");
+
+    const store = new ProviderStoreManager({
+      baseDir: poolDir,
+      defaultClaudeConfigDir: claudeHome,
+    });
+    store.ensureClaudeAccount("claude-2");
+    const renamedClaude = store.renameClaudeAccount("claude-2", "Claude Pro Team");
+    assert.strictEqual(renamedClaude.label, "Claude Pro Team");
+    assert.throws(() => store.renameClaudeAccount("claude-2", ""), /không được để trống/);
+    assert.throws(() => store.renameClaudeAccount("missing-acc", "X"), /Không tìm thấy/);
+
+    store.setClaudeStrategy("round-robin");
+    const claudeSnap = store.buildClaudeSectionSnapshot(null, null);
+    assert.strictEqual(claudeSnap.nextScheduledAccount, "default");
+    assert.strictEqual(
+      claudeSnap.accounts.find((a) => a.alias === "claude-2")?.label,
+      "Claude Pro Team"
+    );
+  });
 });

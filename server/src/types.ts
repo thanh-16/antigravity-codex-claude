@@ -245,6 +245,7 @@ export interface ClaudeSectionSnapshot {
   binaryError: string | null;
   routingStrategy: RoutingStrategy;
   activePrimaryAccount: string;
+  nextScheduledAccount?: string | null;
   defaultModel: string;
   availableModels: ModelCatalogEntry[];
   totalCalls: number;
@@ -269,6 +270,7 @@ export interface PanelSnapshotPayload {
   poolConfigFile: string;
   routingStrategy: RoutingStrategy;
   activePrimaryAccount: string;
+  nextScheduledAccount?: string | null;
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort;
   cooldownMinutesOnRateLimit: number;

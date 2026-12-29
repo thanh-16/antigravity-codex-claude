@@ -131,6 +131,8 @@ const CodexAccountManageSchema = z.object({
     "login_device",
     "login_browser",
     "set_active",
+    "rename_account",
+    "probe_account",
     "set_strategy",
     "set_default_model",
     "toggle_account",
@@ -150,6 +152,8 @@ const ClaudeAccountManageSchema = z.object({
   action: z.enum([
     "login_browser",
     "set_active",
+    "rename_account",
+    "probe_account",
     "set_strategy",
     "set_default_model",
     "toggle_account",
@@ -362,7 +366,7 @@ async function buildUnifiedStatusPayload(
 const mcpServer = new Server(
   {
     name: "chatgpt-codex",
-    version: "2.0.0",
+    version: "2.1.0",
   },
   {
     capabilities: {
@@ -563,6 +567,8 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
                 "login_device",
                 "login_browser",
                 "set_active",
+                "rename_account",
+                "probe_account",
                 "set_strategy",
                 "set_default_model",
                 "toggle_account",
@@ -601,6 +607,8 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: [
                 "login_browser",
                 "set_active",
+                "rename_account",
+                "probe_account",
                 "set_strategy",
                 "set_default_model",
                 "toggle_account",
@@ -787,6 +795,35 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             structuredContent: fresh,
           };
         }
+        case "rename_account": {
+          if (!parsed.alias || !parsed.label) {
+            throw new Error("Cần truyền đủ 'alias' và 'label' mới.");
+          }
+          const renamed = poolManager.renameAccount(parsed.alias, parsed.label);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã đổi tên '${renamed.alias}' thành '${renamed.label}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "probe_account": {
+          if (!parsed.alias) throw new Error("Cần truyền 'alias' cần kiểm tra.");
+          const normalized = AccountPoolManager.validateAlias(parsed.alias);
+          const state = poolManager.loadState();
+          const rec = state.accounts.find((a) => a.alias === normalized);
+          if (!rec) throw new Error(`Không tìm thấy tài khoản Codex '${normalized}'.`);
+          const live = await codexRunner.probeAccountLive(rec, state.defaultModel);
+          const fresh = await buildUnifiedStatusPayload(false);
+          const entry = fresh.accounts.find((a) => a.alias === normalized);
+          if (entry) {
+            entry.liveProbeStatus = live.status;
+            entry.liveProbeDetail = live.detail;
+          }
+          return {
+            content: [{ type: "text", text: `[${normalized}] ${live.detail}` }],
+            structuredContent: fresh,
+          };
+        }
         case "set_strategy": {
           if (!parsed.strategy) throw new Error("Cần truyền 'strategy'.");
           const updated = poolManager.setStrategy(parsed.strategy);
@@ -903,6 +940,35 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: `Đã đặt '${st.claude.activeAccount}' làm tài khoản Claude ưu tiên.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "rename_account": {
+          if (!parsed.alias || !parsed.label) {
+            throw new Error("Cần truyền đủ 'alias' và 'label' mới.");
+          }
+          const renamed = providerStore.renameClaudeAccount(parsed.alias, parsed.label);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã đổi tên Claude '${renamed.alias}' thành '${renamed.label}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "probe_account": {
+          if (!parsed.alias) throw new Error("Cần truyền 'alias' tài khoản Claude cần kiểm tra.");
+          const normalized = AccountPoolManager.validateAlias(parsed.alias);
+          const st = providerStore.loadState();
+          const rec = st.claude.accounts.find((a) => a.alias === normalized);
+          if (!rec) throw new Error(`Không tìm thấy tài khoản Claude '${normalized}'.`);
+          const live = await claudeRunner.probeAccountLive(rec, st.claude.defaultModel);
+          const fresh = await buildUnifiedStatusPayload(false);
+          const entry = fresh.claude?.accounts.find((a) => a.alias === normalized);
+          if (entry) {
+            entry.liveProbeStatus = live.status;
+            entry.liveProbeDetail = live.detail;
+          }
+          return {
+            content: [{ type: "text", text: `[claude:${normalized}] ${live.detail}` }],
             structuredContent: fresh,
           };
         }

@@ -18,6 +18,7 @@ import type {
 } from "../src/types.js";
 
 type ActiveTab = "controls" | "accounts" | "activity";
+type HistoryFilter = "all" | ProviderKind;
 
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   low: "Low",
@@ -63,10 +64,15 @@ interface UiState {
   snapshot: PanelSnapshotPayload | null;
   viewProvider: ProviderKind;
   activeTab: ActiveTab;
+  historyFilter: HistoryFilter;
   isBusy: boolean;
   banner: { text: string; isError: boolean } | null;
   pendingLogin: LoginLaunchResult | null;
   isAddOpen: boolean;
+  editingProfileId: string | null;
+  renamingKey: string | null; // e.g. "codex:default" or "claude:acc-2"
+  renameDraft: string;
+  confirmKey: string | null; // 2-step inline delete confirmation
   compatDraft: CompatFormDraft;
   canSendMessage: boolean;
   canOpenLinks: boolean;
@@ -76,10 +82,15 @@ const uiState: UiState = {
   snapshot: null,
   viewProvider: "codex",
   activeTab: "controls",
+  historyFilter: "all",
   isBusy: false,
   banner: null,
   pendingLogin: null,
   isAddOpen: false,
+  editingProfileId: null,
+  renamingKey: null,
+  renameDraft: "",
+  confirmKey: null,
   compatDraft: {
     id: "deepseek",
     name: "DeepSeek",
@@ -93,7 +104,31 @@ const uiState: UiState = {
   canOpenLinks: false,
 };
 
-const app = new App({ name: "codex-claude-ai-studio", version: "2.0.0" }, {});
+let confirmTimer: number | undefined;
+
+function armConfirm(key: string): void {
+  if (confirmTimer !== undefined) {
+    window.clearTimeout(confirmTimer);
+  }
+  uiState.confirmKey = key;
+  renderApp();
+  confirmTimer = window.setTimeout(() => {
+    if (uiState.confirmKey === key) {
+      uiState.confirmKey = null;
+      renderApp();
+    }
+  }, 3500);
+}
+
+function clearConfirm(): void {
+  if (confirmTimer !== undefined) {
+    window.clearTimeout(confirmTimer);
+    confirmTimer = undefined;
+  }
+  uiState.confirmKey = null;
+}
+
+const app = new App({ name: "codex-claude-ai-studio", version: "2.1.0" }, {});
 
 function createIcon(paths: string[], size = 14): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -151,6 +186,35 @@ function fmtClock(iso: string): string {
   return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 }
 
+function formatCooldownLabel(cooldownUntilUtc: string | null): string {
+  if (!cooldownUntilUtc) return "Hết lượt";
+  const remainingMs = Date.parse(cooldownUntilUtc) - Date.now();
+  if (Number.isNaN(remainingMs) || remainingMs <= 0) return "Hết lượt";
+  const mins = Math.max(1, Math.ceil(remainingMs / 60_000));
+  return `Nghỉ ${mins}p`;
+}
+
+function getAccountDisplayName(alias: string, rawLabel: string): string {
+  const trimmed = rawLabel.trim();
+  if (
+    trimmed.length === 0 ||
+    /^Tài khoản ChatGPT/i.test(trimmed) ||
+    /^Claude \((?:Mặc định|[^)]+)\)$/i.test(trimmed)
+  ) {
+    return alias;
+  }
+  return trimmed;
+}
+
+function resolveDisplayByAlias(
+  accounts: Array<{ alias: string; label: string }>,
+  targetAlias: string | null | undefined
+): string | null {
+  if (!targetAlias) return null;
+  const found = accounts.find((a) => a.alias === targetAlias);
+  return found ? getAccountDisplayName(found.alias, found.label) : targetAlias;
+}
+
 function codexTone(acc: AccountHealthEntry): { dot: string; badge: string; label: string } {
   if (!acc.isEnabled) return { dot: "dot", badge: "badge", label: "Đã tắt" };
   if (!acc.hasAuthFile) return { dot: "dot warn", badge: "badge warn", label: "Chưa đăng nhập" };
@@ -158,7 +222,7 @@ function codexTone(acc: AccountHealthEntry): { dot: string; badge: string; label
     return { dot: "dot err", badge: "badge err", label: "Hết hạn" };
   }
   if (acc.isInCooldown || acc.liveProbeStatus === "RATE_LIMIT") {
-    return { dot: "dot warn", badge: "badge warn", label: "Hết lượt" };
+    return { dot: "dot warn", badge: "badge warn", label: formatCooldownLabel(acc.cooldownUntilUtc) };
   }
   return { dot: "dot ok", badge: "badge ok", label: "Sẵn sàng" };
 }
@@ -170,7 +234,7 @@ function claudeTone(acc: ClaudeAccountHealthEntry): { dot: string; badge: string
     return { dot: "dot err", badge: "badge err", label: "Hết hạn" };
   }
   if (acc.isInCooldown || acc.liveProbeStatus === "RATE_LIMIT") {
-    return { dot: "dot warn", badge: "badge warn", label: "Hết lượt" };
+    return { dot: "dot warn", badge: "badge warn", label: formatCooldownLabel(acc.cooldownUntilUtc) };
   }
   return { dot: "dot ok", badge: "badge ok", label: acc.usesEnvApiKey ? "API Key" : "Sẵn sàng" };
 }
@@ -226,6 +290,7 @@ async function runAction(
   args: Record<string, unknown>,
   successText?: string
 ): Promise<boolean> {
+  clearConfirm();
   uiState.isBusy = true;
   renderApp();
   try {
@@ -307,7 +372,10 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
     btn.addEventListener("click", () => {
       uiState.viewProvider = item.id;
       uiState.isAddOpen = false;
+      uiState.editingProfileId = null;
+      uiState.renamingKey = null;
       uiState.pendingLogin = null;
+      clearConfirm();
       void runAction("provider_manage", {
         action: "set_active_provider",
         provider: item.id,
@@ -320,7 +388,7 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
   const actions = el("div", "top-actions");
 
   const probeBtn = el("button", "btn btn-ghost");
-  probeBtn.title = "Kiểm tra kết nối trực tiếp";
+  probeBtn.title = "Kiểm tra kết nối tất cả";
   probeBtn.disabled = uiState.isBusy;
   probeBtn.append(createIcon(ICONS.pulse, 13), document.createTextNode("Kiểm tra"));
   probeBtn.addEventListener("click", () => {
@@ -356,9 +424,11 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
   if (uiState.viewProvider === "codex") {
     for (const acc of snapshot.accounts) {
       const tone = codexTone(acc);
+      const displayName = getAccountDisplayName(acc.alias, acc.label);
       const chip = el("button", acc.isActivePrimary ? "chip active" : "chip");
       chip.disabled = uiState.isBusy;
-      chip.append(el("span", tone.dot), document.createTextNode(acc.alias));
+      chip.title = `${displayName} (${acc.alias})`;
+      chip.append(el("span", tone.dot), el("span", "chip-text", displayName));
       chip.addEventListener("click", () => {
         if (acc.isActivePrimary) {
           uiState.activeTab = "accounts";
@@ -382,9 +452,11 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
     calls = claude.totalCalls;
     for (const acc of claude.accounts) {
       const tone = claudeTone(acc);
+      const displayName = getAccountDisplayName(acc.alias, acc.label);
       const chip = el("button", acc.isActivePrimary ? "chip active" : "chip");
       chip.disabled = uiState.isBusy;
-      chip.append(el("span", tone.dot), document.createTextNode(acc.alias));
+      chip.title = `${displayName} (${acc.alias})`;
+      chip.append(el("span", tone.dot), el("span", "chip-text", displayName));
       chip.addEventListener("click", () => {
         if (acc.isActivePrimary) {
           uiState.activeTab = "accounts";
@@ -408,7 +480,7 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
       const tone = compatTone(p);
       const chip = el("button", p.isActive ? "chip active" : "chip");
       chip.disabled = uiState.isBusy;
-      chip.append(el("span", tone.dot), document.createTextNode(p.name));
+      chip.append(el("span", tone.dot), el("span", "chip-text", p.name));
       chip.addEventListener("click", () => {
         if (p.isActive) {
           uiState.activeTab = "accounts";
@@ -427,10 +499,10 @@ function renderOverview(snapshot: PanelSnapshotPayload): HTMLElement {
 
   const addChip = el("button", "chip add");
   addChip.disabled = uiState.isBusy;
-  addChip.title = uiState.viewProvider === "openai-compat" ? "Thêm API" : "Thêm tài khoản";
   addChip.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm"));
   addChip.addEventListener("click", () => {
     uiState.activeTab = "accounts";
+    uiState.editingProfileId = null;
     uiState.isAddOpen = true;
     renderApp();
   });
@@ -500,6 +572,7 @@ function renderTabs(snapshot: PanelSnapshotPayload): HTMLElement {
     }
     btn.addEventListener("click", () => {
       uiState.activeTab = t.id;
+      clearConfirm();
       renderApp();
     });
     nav.appendChild(btn);
@@ -625,7 +698,16 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     box.appendChild(eField);
 
     const sField = el("div", "row-field");
-    sField.appendChild(el("span", "label", "Chế độ"));
+    const sHead = el("div", "row-head");
+    sHead.appendChild(el("span", "label", "Chế độ"));
+    if (snapshot.routingStrategy === "round-robin") {
+      const nextName = resolveDisplayByAlias(snapshot.accounts, snapshot.nextScheduledAccount);
+      if (nextName) {
+        sHead.appendChild(el("span", "muted", `Kế tiếp: ${nextName}`));
+      }
+    }
+    sField.appendChild(sHead);
+
     const sSeg = el("div", "seg");
     for (const st of STRATEGY_ITEMS) {
       const b = el(
@@ -645,7 +727,7 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
 
     const ask = renderAskBar(
       `Hỏi ${snapshot.defaultModel}...`,
-      `Dùng codex_ask (provider=codex, model=${snapshot.defaultModel}, effort=${snapshot.defaultReasoningEffort}, account=${snapshot.activePrimaryAccount})`
+      `Dùng codex_ask (provider=codex, model=${snapshot.defaultModel}, effort=${snapshot.defaultReasoningEffort})`
     );
     if (ask) box.appendChild(ask);
     return box;
@@ -701,7 +783,16 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     box.appendChild(mField);
 
     const sField = el("div", "row-field");
-    sField.appendChild(el("span", "label", "Chế độ"));
+    const sHead = el("div", "row-head");
+    sHead.appendChild(el("span", "label", "Chế độ"));
+    if (claude.routingStrategy === "round-robin") {
+      const nextName = resolveDisplayByAlias(claude.accounts, claude.nextScheduledAccount);
+      if (nextName) {
+        sHead.appendChild(el("span", "muted", `Kế tiếp: ${nextName}`));
+      }
+    }
+    sField.appendChild(sHead);
+
     const sSeg = el("div", "seg");
     for (const st of STRATEGY_ITEMS) {
       const b = el(
@@ -721,7 +812,7 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
 
     const ask = renderAskBar(
       `Hỏi ${claude.defaultModel}...`,
-      `Dùng codex_ask (provider=claude, model=${claude.defaultModel}, account=${claude.activePrimaryAccount})`
+      `Dùng codex_ask (provider=claude, model=${claude.defaultModel})`
     );
     if (ask) box.appendChild(ask);
     return box;
@@ -740,6 +831,7 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     const go = el("button", "btn btn-primary", "Thêm API");
     go.addEventListener("click", () => {
       uiState.activeTab = "accounts";
+      uiState.editingProfileId = null;
       uiState.isAddOpen = true;
       renderApp();
     });
@@ -871,17 +963,70 @@ function renderLoginCallout(container: HTMLElement): void {
   container.appendChild(callout);
 }
 
+function renderInlineRenameRow(
+  toolName: "codex_account_manage" | "claude_account_manage",
+  alias: string
+): HTMLElement {
+  const row = el("div", "list-row");
+  const wrap = el("div", "rename-row");
+  const input = el("input", "input");
+  input.value = uiState.renameDraft;
+  input.placeholder = "Tên gợi nhớ (vd: Business Cty)";
+  input.maxLength = 64;
+  input.addEventListener("input", () => {
+    uiState.renameDraft = input.value;
+  });
+
+  const submit = (): void => {
+    const nextLabel = input.value.trim();
+    if (!nextLabel) return;
+    uiState.renamingKey = null;
+    void runAction(toolName, { action: "rename_account", alias, label: nextLabel });
+  };
+  const cancel = (): void => {
+    uiState.renamingKey = null;
+    renderApp();
+  };
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submit();
+    if (e.key === "Escape") cancel();
+  });
+
+  const saveBtn = el("button", "btn btn-primary", "Lưu");
+  saveBtn.disabled = uiState.isBusy;
+  saveBtn.addEventListener("click", submit);
+
+  const cancelBtn = el("button", "btn btn-ghost", "Hủy");
+  cancelBtn.addEventListener("click", cancel);
+
+  wrap.append(input, saveBtn, cancelBtn);
+  row.appendChild(wrap);
+  window.setTimeout(() => input.focus(), 0);
+  return row;
+}
+
 function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
   const card = el("section", "surface flush");
 
   if (uiState.viewProvider === "codex") {
     for (const acc of snapshot.accounts) {
+      const renameKey = `codex:${acc.alias}`;
+      if (uiState.renamingKey === renameKey) {
+        card.appendChild(renderInlineRenameRow("codex_account_manage", acc.alias));
+        continue;
+      }
+
       const tone = codexTone(acc);
+      const displayName = getAccountDisplayName(acc.alias, acc.label);
       const row = el("div", "list-row");
 
       const left = el("div", "list-left");
       const titleLine = el("div", "list-title-line");
-      titleLine.append(el("span", tone.dot), el("span", "list-name", acc.alias));
+      titleLine.append(el("span", tone.dot), el("span", "list-name", displayName));
+      if (displayName.toLowerCase() !== acc.alias.toLowerCase()) {
+        titleLine.appendChild(el("span", "muted mono", acc.alias));
+      }
       if (acc.isActivePrimary) {
         titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
       } else if (!acc.hasAuthFile || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
@@ -917,13 +1062,26 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
           });
           actions.appendChild(useBtn);
         }
-        const reloginBtn = el("button", "btn btn-ghost", "Đăng nhập lại");
-        reloginBtn.disabled = uiState.isBusy;
-        reloginBtn.addEventListener("click", () => {
-          void runAction("codex_account_manage", { action: "login_browser", alias: acc.alias });
+        const testBtn = el("button", "btn btn-ghost", "Test");
+        testBtn.disabled = uiState.isBusy || !acc.isEnabled;
+        testBtn.addEventListener("click", () => {
+          void runAction(
+            "codex_account_manage",
+            { action: "probe_account", alias: acc.alias },
+            `Đã kiểm tra '${displayName}'.`
+          );
         });
-        actions.appendChild(reloginBtn);
+        actions.appendChild(testBtn);
       }
+
+      const renameBtn = el("button", "btn btn-ghost", "Đổi tên");
+      renameBtn.disabled = uiState.isBusy;
+      renameBtn.addEventListener("click", () => {
+        uiState.renamingKey = renameKey;
+        uiState.renameDraft = displayName;
+        renderApp();
+      });
+      actions.appendChild(renameBtn);
 
       if (acc.isInCooldown) {
         const clearBtn = el("button", "btn btn-ghost", "Mở lại");
@@ -946,9 +1104,19 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       actions.appendChild(toggleBtn);
 
       if (acc.alias !== "default") {
-        const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
+        const delKey = `del:codex:${acc.alias}`;
+        const armed = uiState.confirmKey === delKey;
+        const rmBtn = el(
+          "button",
+          armed ? "btn btn-confirm-danger" : "btn btn-ghost btn-danger",
+          armed ? "Chắc chắn?" : "Xóa"
+        );
         rmBtn.disabled = uiState.isBusy;
         rmBtn.addEventListener("click", () => {
+          if (!armed) {
+            armConfirm(delKey);
+            return;
+          }
           void runAction("codex_account_manage", { action: "remove_account", alias: acc.alias });
         });
         actions.appendChild(rmBtn);
@@ -982,10 +1150,14 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       head.appendChild(closeBtn);
       form.appendChild(head);
 
-      const aliasInput = el("input", "input");
+      const g = el("div", "grid-2");
+      const aliasInput = el("input", "input mono");
       aliasInput.value = suggested;
-      aliasInput.placeholder = "Tên tài khoản (vd: acc-2)";
-      form.appendChild(aliasInput);
+      aliasInput.placeholder = "Mã (vd: acc-2)";
+      const labelInput = el("input", "input");
+      labelInput.placeholder = "Tên gợi nhớ (vd: Business Cty)";
+      g.append(aliasInput, labelInput);
+      form.appendChild(g);
 
       const btns = el("div", "list-actions");
       const bBtn = el("button", "btn btn-primary", "Trình duyệt (Business)");
@@ -994,7 +1166,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
         const v = aliasInput.value.trim();
         if (!v) return;
         uiState.isAddOpen = false;
-        void runAction("codex_account_manage", { action: "login_browser", alias: v });
+        void runAction("codex_account_manage", {
+          action: "login_browser",
+          alias: v,
+          label: labelInput.value.trim() || undefined,
+        });
       });
       const dBtn = el("button", "btn", "Mã thiết bị (Plus)");
       dBtn.disabled = uiState.isBusy;
@@ -1002,7 +1178,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
         const v = aliasInput.value.trim();
         if (!v) return;
         uiState.isAddOpen = false;
-        void runAction("codex_account_manage", { action: "login_device", alias: v });
+        void runAction("codex_account_manage", {
+          action: "login_device",
+          alias: v,
+          label: labelInput.value.trim() || undefined,
+        });
       });
       btns.append(bBtn, dBtn);
       form.appendChild(btns);
@@ -1016,12 +1196,22 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
   if (uiState.viewProvider === "claude") {
     const claude = snapshot.claude!;
     for (const acc of claude.accounts) {
+      const renameKey = `claude:${acc.alias}`;
+      if (uiState.renamingKey === renameKey) {
+        card.appendChild(renderInlineRenameRow("claude_account_manage", acc.alias));
+        continue;
+      }
+
       const tone = claudeTone(acc);
+      const displayName = getAccountDisplayName(acc.alias, acc.label);
       const row = el("div", "list-row");
 
       const left = el("div", "list-left");
       const titleLine = el("div", "list-title-line");
-      titleLine.append(el("span", tone.dot), el("span", "list-name", acc.alias));
+      titleLine.append(el("span", tone.dot), el("span", "list-name", displayName));
+      if (displayName.toLowerCase() !== acc.alias.toLowerCase()) {
+        titleLine.appendChild(el("span", "muted mono", acc.alias));
+      }
       if (acc.isActivePrimary) {
         titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
       } else if (!acc.hasAuthState || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
@@ -1047,14 +1237,35 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
           void runAction("claude_account_manage", { action: "login_browser", alias: acc.alias });
         });
         actions.appendChild(loginBtn);
-      } else if (!acc.isActivePrimary) {
-        const useBtn = el("button", "btn btn-soft", "Dùng");
-        useBtn.disabled = uiState.isBusy;
-        useBtn.addEventListener("click", () => {
-          void runAction("claude_account_manage", { action: "set_active", alias: acc.alias });
+      } else {
+        if (!acc.isActivePrimary) {
+          const useBtn = el("button", "btn btn-soft", "Dùng");
+          useBtn.disabled = uiState.isBusy;
+          useBtn.addEventListener("click", () => {
+            void runAction("claude_account_manage", { action: "set_active", alias: acc.alias });
+          });
+          actions.appendChild(useBtn);
+        }
+        const testBtn = el("button", "btn btn-ghost", "Test");
+        testBtn.disabled = uiState.isBusy || !claude.binary || !acc.isEnabled;
+        testBtn.addEventListener("click", () => {
+          void runAction(
+            "claude_account_manage",
+            { action: "probe_account", alias: acc.alias },
+            `Đã kiểm tra Claude '${displayName}'.`
+          );
         });
-        actions.appendChild(useBtn);
+        actions.appendChild(testBtn);
       }
+
+      const renameBtn = el("button", "btn btn-ghost", "Đổi tên");
+      renameBtn.disabled = uiState.isBusy;
+      renameBtn.addEventListener("click", () => {
+        uiState.renamingKey = renameKey;
+        uiState.renameDraft = displayName;
+        renderApp();
+      });
+      actions.appendChild(renameBtn);
 
       const toggleBtn = el("button", "btn btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
       toggleBtn.disabled = uiState.isBusy;
@@ -1068,9 +1279,19 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       actions.appendChild(toggleBtn);
 
       if (acc.alias !== "default") {
-        const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
+        const delKey = `del:claude:${acc.alias}`;
+        const armed = uiState.confirmKey === delKey;
+        const rmBtn = el(
+          "button",
+          armed ? "btn btn-confirm-danger" : "btn btn-ghost btn-danger",
+          armed ? "Chắc chắn?" : "Xóa"
+        );
         rmBtn.disabled = uiState.isBusy;
         rmBtn.addEventListener("click", () => {
+          if (!armed) {
+            armConfirm(delKey);
+            return;
+          }
           void runAction("claude_account_manage", { action: "remove_account", alias: acc.alias });
         });
         actions.appendChild(rmBtn);
@@ -1104,9 +1325,14 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       head.appendChild(closeBtn);
       form.appendChild(head);
 
-      const aliasInput = el("input", "input");
+      const g = el("div", "grid-2");
+      const aliasInput = el("input", "input mono");
       aliasInput.value = suggested;
-      form.appendChild(aliasInput);
+      aliasInput.placeholder = "Mã (vd: claude-2)";
+      const labelInput = el("input", "input");
+      labelInput.placeholder = "Tên gợi nhớ (vd: Claude Pro)";
+      g.append(aliasInput, labelInput);
+      form.appendChild(g);
 
       const loginNew = el("button", "btn btn-primary", "Đăng nhập Claude");
       loginNew.disabled = uiState.isBusy || !claude.binary;
@@ -1114,7 +1340,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
         const v = aliasInput.value.trim();
         if (!v) return;
         uiState.isAddOpen = false;
-        void runAction("claude_account_manage", { action: "login_browser", alias: v });
+        void runAction("claude_account_manage", {
+          action: "login_browser",
+          alias: v,
+          label: labelInput.value.trim() || undefined,
+        });
       });
       form.appendChild(loginNew);
       card.appendChild(form);
@@ -1161,12 +1391,40 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     testBtn.addEventListener("click", () => {
       void runAction("provider_manage", { action: "probe_profile", profile_id: p.id });
     });
-    const rmBtn = el("button", "btn btn-ghost btn-danger", "Xóa");
+
+    const editBtn = el("button", "btn btn-ghost", "Sửa");
+    editBtn.disabled = uiState.isBusy;
+    editBtn.addEventListener("click", () => {
+      uiState.editingProfileId = p.id;
+      uiState.isAddOpen = true;
+      uiState.compatDraft = {
+        id: p.id,
+        name: p.name,
+        preset: p.preset,
+        baseUrl: p.baseUrl,
+        defaultModel: p.defaultModel,
+        apiKey: "",
+        apiKeyEnvVar: p.apiKeyEnvVar ?? "",
+      };
+      renderApp();
+    });
+
+    const delKey = `del:api:${p.id}`;
+    const armed = uiState.confirmKey === delKey;
+    const rmBtn = el(
+      "button",
+      armed ? "btn btn-confirm-danger" : "btn btn-ghost btn-danger",
+      armed ? "Chắc chắn?" : "Xóa"
+    );
     rmBtn.disabled = uiState.isBusy;
     rmBtn.addEventListener("click", () => {
+      if (!armed) {
+        armConfirm(delKey);
+        return;
+      }
       void runAction("provider_manage", { action: "remove_profile", profile_id: p.id });
     });
-    actions.append(testBtn, rmBtn);
+    actions.append(testBtn, editBtn, rmBtn);
     row.appendChild(actions);
     card.appendChild(row);
   }
@@ -1175,17 +1433,22 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     const addRow = el("button", "list-footer-btn");
     addRow.append(createIcon(ICONS.plus, 13), document.createTextNode("Thêm API"));
     addRow.addEventListener("click", () => {
+      uiState.editingProfileId = null;
       uiState.isAddOpen = true;
       renderApp();
     });
     card.appendChild(addRow);
   } else {
+    const isEdit = Boolean(uiState.editingProfileId);
     const form = el("div", "add-form");
     const head = el("div", "row-head");
-    head.appendChild(el("span", "label", "Thêm kết nối API"));
+    head.appendChild(
+      el("span", "label", isEdit ? `Sửa kết nối '${uiState.editingProfileId}'` : "Thêm kết nối API")
+    );
     if (compat.profiles.length > 0) {
       const closeBtn = el("button", "btn btn-ghost", "Đóng");
       closeBtn.addEventListener("click", () => {
+        uiState.editingProfileId = null;
         uiState.isAddOpen = false;
         renderApp();
       });
@@ -1193,35 +1456,38 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     }
     form.appendChild(head);
 
-    const presets = el("div", "quick-row");
-    for (const pr of compat.presets) {
-      const b = el(
-        "button",
-        uiState.compatDraft.preset === pr.id ? "pill-btn active" : "pill-btn",
-        pr.name
-      );
-      b.addEventListener("click", () => {
-        applyPreset(pr);
-        renderApp();
-      });
-      presets.appendChild(b);
+    if (!isEdit) {
+      const presets = el("div", "quick-row");
+      for (const pr of compat.presets) {
+        const b = el(
+          "button",
+          uiState.compatDraft.preset === pr.id ? "pill-btn active" : "pill-btn",
+          pr.name
+        );
+        b.addEventListener("click", () => {
+          applyPreset(pr);
+          renderApp();
+        });
+        presets.appendChild(b);
+      }
+      form.appendChild(presets);
     }
-    form.appendChild(presets);
 
     const g1 = el("div", "grid-2");
     const idIn = el("input", "input mono");
     idIn.value = uiState.compatDraft.id;
     idIn.placeholder = "Mã (vd: deepseek)";
+    idIn.disabled = isEdit;
     idIn.addEventListener("input", () => {
       uiState.compatDraft.id = idIn.value;
     });
-    const modelIn = el("input", "input mono");
-    modelIn.value = uiState.compatDraft.defaultModel;
-    modelIn.placeholder = "Model";
-    modelIn.addEventListener("input", () => {
-      uiState.compatDraft.defaultModel = modelIn.value;
+    const nameIn = el("input", "input");
+    nameIn.value = uiState.compatDraft.name;
+    nameIn.placeholder = "Tên hiển thị (vd: DeepSeek)";
+    nameIn.addEventListener("input", () => {
+      uiState.compatDraft.name = nameIn.value;
     });
-    g1.append(idIn, modelIn);
+    g1.append(idIn, nameIn);
     form.appendChild(g1);
 
     const urlIn = el("input", "input mono");
@@ -1233,12 +1499,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     form.appendChild(urlIn);
 
     const g2 = el("div", "grid-2");
-    const keyIn = el("input", "input mono");
-    keyIn.type = "password";
-    keyIn.value = uiState.compatDraft.apiKey;
-    keyIn.placeholder = "API Key (tùy chọn)";
-    keyIn.addEventListener("input", () => {
-      uiState.compatDraft.apiKey = keyIn.value;
+    const modelIn = el("input", "input mono");
+    modelIn.value = uiState.compatDraft.defaultModel;
+    modelIn.placeholder = "Model";
+    modelIn.addEventListener("input", () => {
+      uiState.compatDraft.defaultModel = modelIn.value;
     });
     const envIn = el("input", "input mono");
     envIn.value = uiState.compatDraft.apiKeyEnvVar;
@@ -1246,10 +1511,21 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     envIn.addEventListener("input", () => {
       uiState.compatDraft.apiKeyEnvVar = envIn.value;
     });
-    g2.append(keyIn, envIn);
+    g2.append(modelIn, envIn);
     form.appendChild(g2);
 
-    const saveBtn = el("button", "btn btn-primary", "Lưu kết nối");
+    const keyIn = el("input", "input mono");
+    keyIn.type = "password";
+    keyIn.value = uiState.compatDraft.apiKey;
+    keyIn.placeholder = isEdit
+      ? "API Key mới (để trống để giữ key cũ)"
+      : "API Key (tùy chọn nếu dùng biến ENV hoặc Ollama)";
+    keyIn.addEventListener("input", () => {
+      uiState.compatDraft.apiKey = keyIn.value;
+    });
+    form.appendChild(keyIn);
+
+    const saveBtn = el("button", "btn btn-primary", isEdit ? "Cập nhật" : "Lưu kết nối");
     saveBtn.disabled = uiState.isBusy;
     saveBtn.addEventListener("click", () => {
       const d = uiState.compatDraft;
@@ -1272,10 +1548,11 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
           api_key_env_var: d.apiKeyEnvVar.trim() || undefined,
           set_active: true,
         },
-        `Đã lưu ${d.name || d.id}.`
+        isEdit ? `Đã cập nhật ${d.name || d.id}.` : `Đã lưu ${d.name || d.id}.`
       ).then((ok) => {
         if (ok) {
           uiState.compatDraft.apiKey = "";
+          uiState.editingProfileId = null;
           uiState.isAddOpen = false;
           renderApp();
         }
@@ -1303,12 +1580,60 @@ function applyPreset(pr: OpenAiCompatPreset): void {
 function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
   const card = el("section", "surface flush");
 
-  if (snapshot.recentActivity.length === 0) {
+  const filterBar = el("div", "filter-bar");
+  const filterGroup = el("div", "quick-row");
+  const filters: Array<{ id: HistoryFilter; label: string }> = [
+    { id: "all", label: "Tất cả" },
+    { id: "codex", label: "Codex" },
+    { id: "claude", label: "Claude" },
+    { id: "openai-compat", label: "API" },
+  ];
+  for (const f of filters) {
+    const b = el(
+      "button",
+      uiState.historyFilter === f.id ? "pill-btn active" : "pill-btn",
+      f.label
+    );
+    b.addEventListener("click", () => {
+      uiState.historyFilter = f.id;
+      renderApp();
+    });
+    filterGroup.appendChild(b);
+  }
+  filterBar.appendChild(filterGroup);
+
+  if (snapshot.recentActivity.length > 0) {
+    const clearKey = "clear:history";
+    const armed = uiState.confirmKey === clearKey;
+    const clrBtn = el(
+      "button",
+      armed ? "btn btn-confirm-danger" : "btn btn-ghost btn-danger",
+      armed ? "Chắc chắn?" : "Xóa"
+    );
+    clrBtn.disabled = uiState.isBusy;
+    clrBtn.addEventListener("click", () => {
+      if (!armed) {
+        armConfirm(clearKey);
+        return;
+      }
+      void runAction("provider_manage", { action: "reset_stats" }, "Đã xóa bộ đếm.");
+    });
+    filterBar.appendChild(clrBtn);
+  }
+  card.appendChild(filterBar);
+
+  const filtered = snapshot.recentActivity.filter((row) => {
+    if (uiState.historyFilter === "all") return true;
+    const p: ProviderKind = row.provider ?? "codex";
+    return p === uiState.historyFilter;
+  });
+
+  if (filtered.length === 0) {
     card.appendChild(el("div", "empty", "Chưa có lịch sử gọi."));
     return card;
   }
 
-  for (const row of snapshot.recentActivity.slice(0, 12)) {
+  for (const row of filtered.slice(0, 15)) {
     const item = el("div", "log-row num");
     const tag =
       row.provider === "claude" ? "claude" : row.provider === "openai-compat" ? "api" : "codex";
@@ -1316,8 +1641,14 @@ function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
     item.appendChild(el("span", "muted", fmtClock(row.timestampUtc)));
 
     const main = el("div", "list-left");
+    const accDisplay =
+      tag === "codex"
+        ? (resolveDisplayByAlias(snapshot.accounts, row.accountAlias) ?? row.accountAlias)
+        : tag === "claude" && snapshot.claude
+          ? (resolveDisplayByAlias(snapshot.claude.accounts, row.accountAlias) ?? row.accountAlias)
+          : row.accountAlias;
     main.append(
-      el("span", "list-name", `${row.accountAlias} · ${row.model}`),
+      el("span", "list-name", `${accDisplay} · ${row.model}`),
       el(
         "span",
         "muted",
@@ -1328,6 +1659,9 @@ function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
         }`
       )
     );
+    if (row.status === "FAILED" && row.note) {
+      main.appendChild(el("span", "log-err", row.note));
+    }
     item.appendChild(main);
 
     const right = el("div", "log-right");
@@ -1339,12 +1673,6 @@ function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
     card.appendChild(item);
   }
 
-  const clearRow = el("button", "list-footer-btn", "Xóa lịch sử");
-  clearRow.disabled = uiState.isBusy;
-  clearRow.addEventListener("click", () => {
-    void runAction("provider_manage", { action: "reset_stats" }, "Đã xóa bộ đếm.");
-  });
-  card.appendChild(clearRow);
   return card;
 }
 

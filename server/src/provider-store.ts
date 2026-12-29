@@ -671,6 +671,59 @@ export class ProviderStoreManager {
     return found;
   }
 
+  public renameClaudeAccount(
+    rawAlias: string,
+    rawLabel: string
+  ): ClaudeAccountRecord {
+    const alias = AccountPoolManager.validateAlias(rawAlias);
+    const label = rawLabel.trim().slice(0, 64);
+    if (label.length === 0) {
+      throw new Error("Tên hiển thị không được để trống.");
+    }
+    const state = this.loadState();
+    const found = state.claude.accounts.find((acc) => acc.alias === alias);
+    if (!found) {
+      throw new Error(`Không tìm thấy tài khoản Claude '${alias}'.`);
+    }
+    found.label = label;
+    this.saveState(state);
+    return found;
+  }
+
+  public peekNextClaudeAlias(
+    state: MultiProviderState,
+    nowUtc: Date = new Date()
+  ): string | null {
+    const enabled = state.claude.accounts.filter((acc) => acc.isEnabled);
+    if (enabled.length === 0) {
+      return null;
+    }
+    const nowMs = nowUtc.getTime();
+    const healthy = enabled.filter((acc) => {
+      if (acc.isAuthExpired) return false;
+      if (acc.cooldownUntilUtc && Date.parse(acc.cooldownUntilUtc) > nowMs) {
+        return false;
+      }
+      return true;
+    });
+    const pool = healthy.length > 0 ? healthy : enabled;
+    if (state.claude.strategy === "pinned") {
+      return (
+        pool.find((acc) => acc.alias === state.claude.activeAccount)?.alias ??
+        pool[0]?.alias ??
+        null
+      );
+    }
+    if (state.claude.strategy === "round-robin") {
+      return pool[state.claude.roundRobinCursor % pool.length]?.alias ?? null;
+    }
+    return (
+      pool.find((acc) => acc.alias === state.claude.activeAccount)?.alias ??
+      pool[0]?.alias ??
+      null
+    );
+  }
+
   public toggleClaudeAccount(rawAlias: string, enabled: boolean): ClaudeAccountRecord {
     const alias = AccountPoolManager.validateAlias(rawAlias);
     const state = this.loadState();
@@ -1262,6 +1315,7 @@ export class ProviderStoreManager {
       binaryError,
       routingStrategy: state.claude.strategy,
       activePrimaryAccount: state.claude.activeAccount,
+      nextScheduledAccount: this.peekNextClaudeAlias(state, nowUtc),
       defaultModel: state.claude.defaultModel,
       availableModels: CLAUDE_MODEL_CATALOG,
       totalCalls,

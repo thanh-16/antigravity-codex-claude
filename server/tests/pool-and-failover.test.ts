@@ -640,6 +640,28 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
       const upsertJson = JSON.stringify(upsertResp);
       assert.strictEqual(upsertJson.includes("sk-e2e-live-secret-9999"), false);
       assert.match(upsertJson, /sk-•••9999/);
+
+      const renameCodexResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "rename_account", alias: "default", label: "Business Primary" },
+      });
+      assert.notStrictEqual(renameCodexResp.isError, true);
+      const renameCodexData = renameCodexResp.structuredContent as {
+        accounts: Array<{ alias: string; label: string }>;
+        nextScheduledAccount: string | null;
+      };
+      assert.strictEqual(renameCodexData.accounts[0]?.label, "Business Primary");
+      assert.strictEqual(renameCodexData.nextScheduledAccount, "default");
+
+      const renameClaudeResp = await client.callTool({
+        name: "claude_account_manage",
+        arguments: { action: "rename_account", alias: "default", label: "Claude Main" },
+      });
+      assert.notStrictEqual(renameClaudeResp.isError, true);
+      const renameClaudeData = renameClaudeResp.structuredContent as {
+        claude: { accounts: Array<{ alias: string; label: string }> };
+      };
+      assert.strictEqual(renameClaudeData.claude.accounts[0]?.label, "Claude Main");
     } finally {
       await client.close();
     }
