@@ -309,6 +309,7 @@ export class AccountPoolManager {
       defaultModel: DEFAULT_MODEL,
       defaultReasoningEffort: DEFAULT_EFFORT,
       cooldownMinutesOnRateLimit: DEFAULT_COOLDOWN_MINUTES,
+      reuseSessions: true,
       accounts: [defaultRecord],
       recentActivity: [],
     };
@@ -395,6 +396,7 @@ export class AccountPoolManager {
         parsed.cooldownMinutesOnRateLimit >= 1
           ? parsed.cooldownMinutesOnRateLimit
           : DEFAULT_COOLDOWN_MINUTES,
+      reuseSessions: parsed.reuseSessions !== false,
       accounts: mergedAccounts,
       recentActivity: normalizedActivity,
     };
@@ -627,6 +629,61 @@ export class AccountPoolManager {
     }
 
     this.saveState(state);
+  }
+
+  public recordHealthCheckOk(alias: string, nowUtc: Date = new Date()): void {
+    const state = this.loadState(nowUtc);
+    const target = state.accounts.find((item) => item.alias === alias);
+    if (!target) {
+      return;
+    }
+    if (!target.isAuthExpired && !target.cooldownUntilUtc && !target.lastErrorSummary) {
+      return;
+    }
+    target.isAuthExpired = false;
+    target.cooldownUntilUtc = null;
+    target.lastErrorSummary = null;
+    this.saveState(state);
+  }
+
+  public recordHealthCheckIssue(
+    alias: string,
+    failureKind: "AUTH_EXPIRED" | "RATE_LIMIT",
+    summary: string,
+    nowUtc: Date = new Date(),
+    attemptStartedAtMs?: number
+  ): void {
+    const state = this.loadState(nowUtc);
+    const target = state.accounts.find((item) => item.alias === alias);
+    if (!target) {
+      return;
+    }
+    target.lastErrorSummary = summary;
+    if (failureKind === "RATE_LIMIT") {
+      const cooldownMs = state.cooldownMinutesOnRateLimit * 60 * 1000;
+      target.cooldownUntilUtc = new Date(
+        nowUtc.getTime() + cooldownMs
+      ).toISOString();
+    } else if (failureKind === "AUTH_EXPIRED") {
+      const latestAuthMtime = AccountPoolManager.getAuthFileMtimeMs(
+        target.codexHomePath
+      );
+      const wasRefreshedConcurrently =
+        attemptStartedAtMs !== undefined &&
+        latestAuthMtime !== null &&
+        latestAuthMtime > attemptStartedAtMs;
+      if (!wasRefreshedConcurrently) {
+        target.isAuthExpired = true;
+      }
+    }
+    this.saveState(state);
+  }
+
+  public setReuseSessions(enabled: boolean): PoolState {
+    const state = this.loadState();
+    state.reuseSessions = Boolean(enabled);
+    this.saveState(state);
+    return state;
   }
 
   public recordFailure(
@@ -1026,6 +1083,7 @@ export class AccountPoolManager {
       defaultModel: state.defaultModel,
       defaultReasoningEffort: state.defaultReasoningEffort,
       cooldownMinutesOnRateLimit: state.cooldownMinutesOnRateLimit,
+      reuseSessions: state.reuseSessions !== false,
       availableModels: this.readAvailableModelCatalog(state),
       totalCalls,
       totalUsage,

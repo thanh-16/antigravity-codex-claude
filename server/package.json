@@ -1,6 +1,6 @@
 {
   "name": "codex-claude-mcp-server",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "Multi-provider OpenAI Codex, Anthropic Claude Code & OpenAI-Compatible MCP App Bridge for Google Antigravity",

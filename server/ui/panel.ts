@@ -134,7 +134,7 @@ function clearConfirm(): void {
   uiState.confirmKey = null;
 }
 
-const app = new App({ name: "codex-claude-ai-studio", version: "2.2.0" }, {});
+const app = new App({ name: "codex-claude-ai-studio", version: "2.3.0" }, {});
 
 function createIcon(paths: string[], size = 14): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -750,7 +750,7 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
   const actions = el("div", "top-actions");
 
   const probeBtn = el("button", "btn btn-ghost");
-  probeBtn.title = "Kiểm tra kết nối tất cả";
+  probeBtn.title = "Kiểm tra kết nối tất cả (Codex 0 token)";
   probeBtn.disabled = uiState.isBusy;
   probeBtn.append(createIcon(ICONS.pulse, 13), document.createTextNode("Kiểm tra"));
   probeBtn.addEventListener("click", () => {
@@ -1125,6 +1125,59 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     }
     sField.appendChild(sSeg);
     box.appendChild(sField);
+
+    const reuseOn = snapshot.reuseSessions !== false;
+    const openCount = snapshot.activeSessionCount ?? 0;
+    const sesField = el("div", "row-field");
+    const sesHead = el("div", "row-head");
+    sesHead.appendChild(el("span", "label", "Phiên hỏi"));
+    const sesStatus = reuseOn
+      ? openCount > 0
+        ? `Giữ cache · ${openCount} phiên`
+        : "Giữ cache (80–95%)"
+      : "Mỗi lượt phiên mới";
+    sesHead.appendChild(el("span", "muted num", sesStatus));
+    sesField.appendChild(sesHead);
+
+    const sesRow = el("div", "quick-row");
+    const keepBtn = el("button", reuseOn ? "pill-btn active" : "pill-btn", "Giữ phiên");
+    keepBtn.title = "Nối tiếp phiên cùng dự án để tận dụng prompt cache 80–95%.";
+    keepBtn.disabled = uiState.isBusy;
+    keepBtn.addEventListener("click", () => {
+      if (reuseOn) return;
+      void runAction("codex_account_manage", { action: "set_reuse_sessions", enabled: true });
+    });
+
+    const freshEachBtn = el(
+      "button",
+      !reuseOn ? "pill-btn active" : "pill-btn",
+      "Phiên mới mỗi lượt"
+    );
+    freshEachBtn.title = "Mỗi lần hỏi mở một phiên độc lập (không giữ ngữ cảnh cũ).";
+    freshEachBtn.disabled = uiState.isBusy;
+    freshEachBtn.addEventListener("click", () => {
+      if (!reuseOn) return;
+      void runAction("codex_account_manage", { action: "set_reuse_sessions", enabled: false });
+    });
+
+    sesRow.append(keepBtn, freshEachBtn);
+
+    if (reuseOn && openCount > 0) {
+      const resetSesBtn = el("button", "pill-btn", "Phiên mới");
+      resetSesBtn.title = "Đóng phiên đang nhớ để bắt đầu chủ đề mới sạch sẽ.";
+      resetSesBtn.disabled = uiState.isBusy;
+      resetSesBtn.addEventListener("click", () => {
+        void runAction(
+          "codex_account_manage",
+          { action: "reset_sessions" },
+          "Đã đặt lại sang phiên hỏi mới."
+        );
+      });
+      sesRow.appendChild(resetSesBtn);
+    }
+
+    sesField.appendChild(sesRow);
+    box.appendChild(sesField);
 
     const ask = renderAskBar(
       `Hỏi ${snapshot.defaultModel}...`,

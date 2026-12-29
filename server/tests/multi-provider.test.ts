@@ -12,10 +12,16 @@ import {
   type ClaudeProcessInvocation,
 } from "../src/claude-runner.js";
 import {
+  applyCodexJsonlLine,
   CodexRunner,
+  computeIncrementalTokenUsage,
+  defaultCodexAppServerProbe,
   defaultCodexQuotaFetcher,
   parseCodexQuotaPayload,
+  type ParsedJsonlAccumulator,
+  type RawProcessInvocation,
 } from "../src/codex-runner.js";
+import { createZeroTokenUsage } from "../src/account-pool.js";
 import { classifyCodexFailure } from "../src/error-classifier.js";
 import {
   OpenAiCompatRunner,
@@ -794,5 +800,517 @@ describe("Multi-Provider (Claude Code & OpenAI-Compatible) Security & Failover S
     assert.strictEqual(html.includes(".dropdown-menu"), true);
     assert.strictEqual(html.includes(':root[data-theme="light"]'), true);
     assert.strictEqual(html.includes(".quota-strip"), true);
+    assert.strictEqual(html.includes("set_reuse_sessions"), true);
+  });
+
+  it("reuses persistent Codex sessions for cache savings, records delta tokens, recovers from stale rollouts, and keeps review ephemeral", async () => {
+    const root = createTempDir("codex-session-resume-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    const workspace = path.join(root, "repo");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"tokens":{}}', "utf8");
+
+    // Unit check for cumulative-to-incremental delta math
+    const delta = computeIncrementalTokenUsage(
+      {
+        inputTokens: 37037,
+        cachedInputTokens: 30539,
+        cacheWriteInputTokens: 0,
+        outputTokens: 11,
+        reasoningOutputTokens: 2,
+      },
+      {
+        inputTokens: 18510,
+        cachedInputTokens: 12032,
+        cacheWriteInputTokens: 0,
+        outputTokens: 5,
+        reasoningOutputTokens: 0,
+      }
+    );
+    assert.strictEqual(delta.inputTokens, 18527);
+    assert.strictEqual(delta.cachedInputTokens, 18507);
+    assert.strictEqual(delta.outputTokens, 6);
+    assert.strictEqual(delta.reasoningOutputTokens, 2);
+
+    const pool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    const seenArgs: string[][] = [];
+    let callIdx = 0;
+
+    const fakeExec = async (inv: RawProcessInvocation) => {
+      seenArgs.push([...inv.cliArgs]);
+      callIdx += 1;
+
+      // Call 1: fresh persistent session returns thread-alpha-111
+      if (callIdx === 1) {
+        return {
+          exitCode: 0,
+          stdoutText: "",
+          stderrText: "",
+          lastMessageText: "Turn 1 answer",
+          threadId: "thread-alpha-111",
+          tokenUsage: {
+            inputTokens: 18510,
+            cachedInputTokens: 12032,
+            cacheWriteInputTokens: 0,
+            outputTokens: 5,
+            reasoningOutputTokens: 0,
+          },
+          didTimeout: false,
+        };
+      }
+      // Call 2: resumed session returns cumulative usage
+      if (callIdx === 2) {
+        return {
+          exitCode: 0,
+          stdoutText: "",
+          stderrText: "",
+          lastMessageText: "Turn 2 answer",
+          threadId: "thread-alpha-111",
+          tokenUsage: {
+            inputTokens: 37037,
+            cachedInputTokens: 30539,
+            cacheWriteInputTokens: 0,
+            outputTokens: 11,
+            reasoningOutputTokens: 0,
+          },
+          didTimeout: false,
+        };
+      }
+      // Call 3: stale rollout failure on resume -> triggers automatic fresh retry (Call 4)
+      if (callIdx === 3) {
+        return {
+          exitCode: 1,
+          stdoutText: "",
+          stderrText: "Error: thread/resume failed: no rollout found for thread id thread-alpha-111",
+          lastMessageText: null,
+          didTimeout: false,
+        };
+      }
+      // Call 4+: fresh responses
+      return {
+        exitCode: 0,
+        stdoutText: "",
+        stderrText: "",
+        lastMessageText: `Answer #${callIdx}`,
+        threadId: `thread-fresh-${callIdx}000`,
+        tokenUsage: {
+          inputTokens: 15000,
+          cachedInputTokens: 9000,
+          cacheWriteInputTokens: 0,
+          outputTokens: 20,
+          reasoningOutputTokens: 0,
+        },
+        didTimeout: false,
+      };
+    };
+
+    const runner = new CodexRunner(pool, fakeExec, "mock-codex.exe");
+
+    // Turn 1: persistent (no --ephemeral, no resume)
+    const r1 = await runner.runAsk({ prompt: "First question", workspaceDir: workspace });
+    assert.strictEqual(r1.resumedSession, false);
+    assert.strictEqual(r1.sessionThreadId, "thread-alpha-111");
+    assert.strictEqual(seenArgs[0]!.includes("--ephemeral"), false);
+    assert.strictEqual(seenArgs[0]!.includes("resume"), false);
+    assert.strictEqual(runner.getActiveSessionCount(), 1);
+
+    // Turn 2: automatically resumes thread-alpha-111 and records TRUE delta (NOT cumulative!)
+    const r2 = await runner.runAsk({ prompt: "Follow-up", workspaceDir: workspace });
+    assert.strictEqual(r2.resumedSession, true);
+    assert.strictEqual(r2.tokenUsage.inputTokens, 18527);
+    assert.strictEqual(r2.tokenUsage.cachedInputTokens, 18507);
+    assert.strictEqual(r2.tokenUsage.outputTokens, 6);
+    const resumeIdx = seenArgs[1]!.indexOf("resume");
+    assert.ok(resumeIdx > 0);
+    assert.strictEqual(seenArgs[1]![resumeIdx + 1], "thread-alpha-111");
+    assert.strictEqual(seenArgs[1]!.includes("--ephemeral"), false);
+    // Pool total should be Turn 1 (18510) + Turn 2 delta (18527) = 37037, NOT 55547
+    assert.strictEqual(pool.loadState().accounts[0]!.tokenUsage.inputTokens, 37037);
+
+    // Turn 3: stale rollout error auto-recovers with a fresh persistent call (Call 4)
+    const r3 = await runner.runAsk({ prompt: "After rollout pruned", workspaceDir: workspace });
+    assert.strictEqual(r3.resumedSession, false);
+    assert.strictEqual(r3.outputText, "Answer #4");
+    assert.strictEqual(seenArgs[2]!.includes("resume"), true);
+    assert.strictEqual(seenArgs[3]!.includes("resume"), false);
+
+    // newSession: true forces fresh thread without resume
+    const r4 = await runner.runAsk({
+      prompt: "Brand new topic",
+      workspaceDir: workspace,
+      newSession: true,
+    });
+    assert.strictEqual(r4.resumedSession, false);
+    assert.strictEqual(seenArgs[4]!.includes("resume"), false);
+
+    // codex_review ALWAYS remains --ephemeral even when reuseSessions is true
+    await runner.runReview({ workspaceDir: workspace, scope: "uncommitted" });
+    assert.strictEqual(seenArgs[5]!.includes("--ephemeral"), true);
+
+    // Disabling reuseSessions switches codex_ask back to --ephemeral
+    pool.setReuseSessions(false);
+    runner.resetSessions();
+    assert.strictEqual(runner.getActiveSessionCount(), 0);
+    await runner.runAsk({ prompt: "Stateless mode", workspaceDir: workspace });
+    assert.strictEqual(seenArgs[6]!.includes("--ephemeral"), true);
+    assert.strictEqual(runner.getActiveSessionCount(), 0);
+  });
+
+  it("performs 0-token live probes via app-server across OK, AUTH_EXPIRED, and RATE_LIMIT without invoking LLM exec", async () => {
+    const root = createTempDir("codex-zero-token-probe-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"tokens":{}}', "utf8");
+
+    const scriptPath = path.join(root, "fake-probe-server.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        'import readline from "node:readline";',
+        'const mode = process.env.PROBE_MODE || "ok";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === 1) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));',
+        '  } else if (msg.id === 2) {',
+        '    if (mode === "auth_expired") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: null, requiresOpenaiAuth: true } }));',
+        '      return;',
+        '    }',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: { type: "chatgpt", planType: "team" }, requiresOpenaiAuth: true } }));',
+        '  } else if (msg.id === 3) {',
+        '    if (mode === "auth_expired") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, error: { code: -32600, message: "codex account authentication required to read rate limits" } }));',
+        '      return;',
+        '    }',
+        '    if (mode === "rate_limit") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { ordinaryUsageAllowed: false, rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1798558239 }, planType: "team" } } }));',
+        '      return;',
+        '    }',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { ordinaryUsageAllowed: true, rateLimits: { primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: 1798558239 }, secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1799117885 }, planType: "team" } } }));',
+        '  } else if (msg.id === 4) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 4, result: { summary: { lifetimeTokens: 1000 }, dailyUsageBuckets: [] } }));',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8"
+    );
+
+    const runStdioProbe = async (mode: string) => {
+      const helperPath = path.join(root, `probe-${mode}.mjs`);
+      fs.writeFileSync(
+        helperPath,
+        `process.env.PROBE_MODE = ${JSON.stringify(mode)}; await import(${JSON.stringify(
+          `file://${scriptPath.replace(/\\/g, "/")}`
+        )});`,
+        "utf8"
+      );
+      return await defaultCodexAppServerProbe({
+        executablePath: process.execPath,
+        prefixArgs: [helperPath],
+        codexHomePath: codexHome,
+        timeoutMs: 4000,
+      });
+    };
+
+    const pOk = await runStdioProbe("ok");
+    assert.strictEqual(pOk.status, "OK");
+    assert.strictEqual(pOk.detail.includes("0 token"), true);
+    assert.strictEqual(pOk.quota?.primary?.remainingPercent, 85);
+
+    const pAuth = await runStdioProbe("auth_expired");
+    assert.strictEqual(pAuth.status, "AUTH_EXPIRED");
+    assert.strictEqual(pAuth.quota, null);
+
+    const pRl = await runStdioProbe("rate_limit");
+    assert.strictEqual(pRl.status, "RATE_LIMIT");
+    assert.strictEqual(pRl.quota?.primary?.remainingPercent, 0);
+
+    // CodexRunner.probeAccountLive must NEVER call LLM executor and must NOT inflate totalCalls
+    const pool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    let execCalled = 0;
+    const runner = new CodexRunner(
+      pool,
+      async () => {
+        execCalled += 1;
+        throw new Error("LLM executor must not run during 0-token probe");
+      },
+      "mock-codex.exe",
+      () => [],
+      defaultCodexQuotaFetcher,
+      async () => pOk
+    );
+
+    const acc = pool.loadState().accounts[0]!;
+    const live = await runner.probeAccountLive(acc);
+    assert.strictEqual(live.status, "OK");
+    assert.strictEqual(execCalled, 0);
+    assert.strictEqual(pool.loadState().accounts[0]!.totalCalls, 0);
+    assert.strictEqual(pool.loadState().accounts[0]!.tokenUsage.inputTokens, 0);
+
+    // Passive probe AUTH_EXPIRED / RATE_LIMIT must update health flags WITHOUT incrementing totalFailures
+    const rlRunner = new CodexRunner(
+      pool,
+      async () => {
+        throw new Error("must not call LLM");
+      },
+      "mock-codex.exe",
+      () => [],
+      defaultCodexQuotaFetcher,
+      async () => pRl
+    );
+    const rlLive = await rlRunner.probeAccountLive(acc);
+    assert.strictEqual(rlLive.status, "RATE_LIMIT");
+    assert.strictEqual(pool.loadState().accounts[0]!.totalFailures, 0);
+    assert.ok(pool.loadState().accounts[0]!.cooldownUntilUtc);
+
+    const authRunner = new CodexRunner(
+      pool,
+      async () => {
+        throw new Error("must not call LLM");
+      },
+      "mock-codex.exe",
+      () => [],
+      defaultCodexQuotaFetcher,
+      async () => pAuth
+    );
+    const authLive = await authRunner.probeAccountLive(acc);
+    assert.strictEqual(authLive.status, "AUTH_EXPIRED");
+    assert.strictEqual(pool.loadState().accounts[0]!.totalFailures, 0);
+    assert.strictEqual(pool.loadState().accounts[0]!.isAuthExpired, true);
+  });
+
+  it("handles app-server edge cases: DNS error mentioning rate limits, -32601 method not found, credits override, and hung usage RPC", async () => {
+    const root = createTempDir("codex-probe-edges-");
+    const scriptPath = path.join(root, "fake-edge-server.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        'import readline from "node:readline";',
+        'const mode = process.env.EDGE_MODE || "dns_err";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const msg = JSON.parse(line);',
+        '  if (msg.id === 1) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));',
+        '  } else if (msg.id === 2) {',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { account: { type: "chatgpt", planType: "team" }, requiresOpenaiAuth: true } }));',
+        '  } else if (msg.id === 3) {',
+        '    if (mode === "dns_err") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, error: { code: -32000, message: "failed to fetch rate limits: dns lookup failed" } }));',
+        '    } else if (mode === "old_cli") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, error: { code: -32601, message: "method account/rateLimits/read not found" } }));',
+        '    } else if (mode === "credits_ok") {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { ordinaryUsageAllowed: true, rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300 }, credits: { hasCredits: true, unlimited: false, balance: "15.00" }, planType: "team" } } }));',
+        '    } else {',
+        '      console.log(JSON.stringify({ jsonrpc: "2.0", id: 3, result: { ordinaryUsageAllowed: true, rateLimits: { primary: { usedPercent: 20, windowDurationMins: 300 }, planType: "plus" } } }));',
+        '    }',
+        '  } else if (msg.id === 4) {',
+        '    if (mode === "usage_hang") return;',
+        '    console.log(JSON.stringify({ jsonrpc: "2.0", id: 4, result: { summary: { lifetimeTokens: 0 }, dailyUsageBuckets: [] } }));',
+        '  }',
+        '});',
+      ].join("\n"),
+      "utf8"
+    );
+
+    const runEdge = async (mode: string, timeoutMs = 4000) => {
+      const helper = path.join(root, `edge-${mode}.mjs`);
+      fs.writeFileSync(
+        helper,
+        `process.env.EDGE_MODE = ${JSON.stringify(mode)}; await import(${JSON.stringify(
+          `file://${scriptPath.replace(/\\/g, "/")}`
+        )});`,
+        "utf8"
+      );
+      return await defaultCodexAppServerProbe({
+        executablePath: process.execPath,
+        prefixArgs: [helper],
+        codexHomePath: root,
+        timeoutMs,
+      });
+    };
+
+    // Network error mentioning "rate limits" MUST be ERROR, NOT RATE_LIMIT
+    assert.strictEqual((await runEdge("dns_err")).status, "ERROR");
+    // Older CLI -32601 mentioning "account/rateLimits/read" MUST be OK, NOT RATE_LIMIT
+    assert.strictEqual((await runEdge("old_cli")).status, "OK");
+    // 0% primary window with active paid credits and ordinaryUsageAllowed=true MUST stay OK
+    assert.strictEqual((await runEdge("credits_ok")).status, "OK");
+    // Hung optional account/usage/read after account+rateLimits succeeded MUST still resolve OK
+    const hungUsage = await runEdge("usage_hang", 250);
+    assert.strictEqual(hungUsage.status, "OK");
+    assert.strictEqual(hungUsage.quota?.primary?.remainingPercent, 80);
+  });
+
+  it("enforces thread_id flag-injection guard, --image= with resume, cross-account/workspace/mtime isolation, and failed/zero-usage resume delta safety", async () => {
+    // Leading hyphen thread_id MUST be rejected by applyCodexJsonlLine
+    const jsonlAcc: ParsedJsonlAccumulator = {
+      tokenUsage: createZeroTokenUsage(),
+      lastAgentMessage: null,
+      threadId: null,
+    };
+    applyCodexJsonlLine(
+      '{"type":"thread.started","thread_id":"--dangerously-bypass-approvals-and-sandbox"}',
+      jsonlAcc
+    );
+    assert.strictEqual(jsonlAcc.threadId, null);
+    applyCodexJsonlLine('{"type":"thread.started","thread_id":"--last-session"}', jsonlAcc);
+    assert.strictEqual(jsonlAcc.threadId, null);
+    applyCodexJsonlLine('{"type":"thread.started","thread_id":"thread_valid_123"}', jsonlAcc);
+    assert.strictEqual(jsonlAcc.threadId, "thread_valid_123");
+
+    const root = createTempDir("codex-session-edges-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    const wsA = path.join(root, "ws-a");
+    const wsB = path.join(root, "ws-b");
+    const imgPath = path.join(root, "shot.png");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    const pool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    const acc2 = pool.ensureAccountEntry("acc-2");
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"t":"1"}', "utf8");
+    fs.writeFileSync(path.join(acc2.codexHomePath, "auth.json"), '{"t":"2"}', "utf8");
+
+    const calls: string[][] = [];
+    let nextScenario: "ok" | "zero_usage_ok" | "rate_limit_fail" = "ok";
+    let seq = 0;
+
+    const runner = new CodexRunner(
+      pool,
+      async (inv) => {
+        calls.push([...inv.cliArgs]);
+        seq += 1;
+        if (nextScenario === "zero_usage_ok") {
+          nextScenario = "ok";
+          return {
+            exitCode: 0,
+            stdoutText: "",
+            stderrText: "",
+            lastMessageText: "Answer via -o without turn.completed",
+            threadId: "thr_acc1_wsa",
+            tokenUsage: createZeroTokenUsage(),
+            lastTurnUsage: null,
+            didTimeout: false,
+          };
+        }
+        if (nextScenario === "rate_limit_fail") {
+          nextScenario = "ok";
+          return {
+            exitCode: 1,
+            stdoutText: "",
+            stderrText: "HTTP 429: rate limit exceeded",
+            lastMessageText: null,
+            tokenUsage: {
+              inputTokens: 12000,
+              cachedInputTokens: 9000,
+              cacheWriteInputTokens: 0,
+              outputTokens: 60,
+              reasoningOutputTokens: 0,
+            },
+            lastTurnUsage: {
+              inputTokens: 12000,
+              cachedInputTokens: 9000,
+              cacheWriteInputTokens: 0,
+              outputTokens: 60,
+              reasoningOutputTokens: 0,
+            },
+            didTimeout: false,
+          };
+        }
+        const isResuming = inv.cliArgs.includes("resume");
+        const isAcc2 = inv.codexHomePath === acc2.codexHomePath;
+        const thr = isAcc2
+          ? "thr_acc2_wsa"
+          : inv.workingDir === wsB
+            ? "thr_acc1_wsb"
+            : "thr_acc1_wsa";
+        const cumIn = isResuming ? 15000 : 10000;
+        const cumCached = isResuming ? 14000 : 6000;
+        const cumOut = isResuming ? 80 : 50;
+        return {
+          exitCode: 0,
+          stdoutText: "",
+          stderrText: "",
+          lastMessageText: `Reply ${seq}`,
+          threadId: thr,
+          tokenUsage: {
+            inputTokens: cumIn,
+            cachedInputTokens: cumCached,
+            cacheWriteInputTokens: 0,
+            outputTokens: cumOut,
+            reasoningOutputTokens: 0,
+          },
+          lastTurnUsage: {
+            inputTokens: cumIn,
+            cachedInputTokens: cumCached,
+            cacheWriteInputTokens: 0,
+            outputTokens: cumOut,
+            reasoningOutputTokens: 0,
+          },
+          didTimeout: false,
+        };
+      },
+      "mock-codex.exe"
+    );
+
+    // Seed wsA on default (10,000 in / 50 out)
+    await runner.runAsk({ prompt: "Q1", workspaceDir: wsA, account: "default" });
+    // Resumed turn with --image= MUST NOT emit bare "-i" before "resume"
+    await runner.runAsk({
+      prompt: "Q2 with screenshot",
+      workspaceDir: wsA,
+      account: "default",
+      imagePaths: [imgPath],
+    });
+    const q2Args = calls[1]!;
+    assert.strictEqual(q2Args.includes(`--image=${imgPath}`), true);
+    assert.strictEqual(q2Args.includes("-i"), false);
+    assert.strictEqual(q2Args.includes("resume"), true);
+
+    // Missing turn.completed (0 usage) must preserve baseline (15,000), NOT reset to 0
+    nextScenario = "zero_usage_ok";
+    await runner.runAsk({ prompt: "Q3 zero usage", workspaceDir: wsA, account: "default" });
+    // Next turn returns cumulative 15,000 -> delta MUST be 0 (not double-counted 15,000!)
+    const q4 = await runner.runAsk({ prompt: "Q4 check baseline", workspaceDir: wsA, account: "default" });
+    assert.strictEqual(q4.tokenUsage.inputTokens, 0);
+
+    // Cross-workspace (wsB) and cross-account (acc-2) must NOT reuse thr_acc1_wsa
+    const wsBRes = await runner.runAsk({ prompt: "Other ws", workspaceDir: wsB, account: "default" });
+    assert.strictEqual(wsBRes.resumedSession, false);
+    const acc2Res = await runner.runAsk({ prompt: "Acc2 wsA", workspaceDir: wsA, account: "acc-2" });
+    assert.strictEqual(acc2Res.resumedSession, false);
+
+    // newSession: true without explicit account MUST clear wsA sessions across BOTH default and acc-2
+    await runner.runAsk({ prompt: "Fresh topic", workspaceDir: wsA, newSession: true });
+    const acc2AfterReset = await runner.runAsk({ prompt: "Acc2 after global reset", workspaceDir: wsA, account: "acc-2" });
+    assert.strictEqual(acc2AfterReset.resumedSession, false);
+
+    // Changing auth.json mtimeMs invalidates cached session for default
+    const future = new Date(Date.now() + 8000);
+    fs.utimesSync(path.join(codexHome, "auth.json"), future, future);
+    const afterRelogin = await runner.runAsk({ prompt: "After relogin", workspaceDir: wsA, account: "default" });
+    assert.strictEqual(afterRelogin.resumedSession, false);
+
+    // Failed resumed turn (429 with cumulative 12,000 vs baseline 10,000) records delta 2,000, NOT 12,000
+    const beforeFailIn = pool.loadState().accounts[0]!.tokenUsage.inputTokens;
+    nextScenario = "rate_limit_fail";
+    await assert.rejects(
+      () => runner.runAsk({ prompt: "Hits 429", workspaceDir: wsA, account: "default" }),
+      /Không thể hoàn tất/
+    );
+    const afterFailIn = pool.loadState().accounts[0]!.tokenUsage.inputTokens;
+    assert.strictEqual(afterFailIn - beforeFailIn, 2000);
   });
 });

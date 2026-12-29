@@ -2,7 +2,7 @@
   "name": "chatgpt-codex",
   "displayName": "Codex · Claude · AI Bridge",
   "description": "Kết nối đa nhà cung cấp (OpenAI ChatGPT Codex CLI, Anthropic Claude Code CLI, DeepSeek, OpenRouter, Groq, xAI, Ollama/LM Studio) kèm bảng điều khiển MCP App tương tác chọn Model, quản lý nhiều tài khoản và đo Token thực tế trong Antigravity.",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "author": {
     "name": "thanh-16",
     "url": "https://github.com/thanh-16"

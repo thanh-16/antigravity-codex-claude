@@ -112,6 +112,7 @@ const CodexAskSchema = z.object({
   image_paths: z.array(z.string().max(1024)).max(6).optional(),
   context_files: z.array(z.string().max(1024)).max(10).optional(),
   timeout_seconds: z.number().int().min(15).max(600).optional(),
+  new_session: z.boolean().optional().default(false),
 });
 
 const CodexReviewSchema = z.object({
@@ -136,6 +137,8 @@ const CodexAccountManageSchema = z.object({
     "probe_account",
     "set_strategy",
     "set_default_model",
+    "set_reuse_sessions",
+    "reset_sessions",
     "toggle_account",
     "clear_cooldown",
     "remove_account",
@@ -217,8 +220,9 @@ function formatExecutionFooter(result: CodexRunSuccess): string {
     typeof result.costUsd === "number" && result.costUsd > 0
       ? ` | Chi phí: $${result.costUsd.toFixed(4)}`
       : "";
+  const sessionPart = result.resumedSession ? " | Nối phiên (cache)" : "";
 
-  return `${result.outputText}\n\n---\n*Thực thi qua ${providerLabel} — Tài khoản/Profile: \`${result.executedAccount}\` | Model: \`${result.executedModel}\`${tokenPart}${costPart} | Thời gian: ${seconds}s${hopNote}*`;
+  return `${result.outputText}\n\n---\n*Thực thi qua ${providerLabel} — Tài khoản/Profile: \`${result.executedAccount}\` | Model: \`${result.executedModel}\`${tokenPart}${costPart}${sessionPart} | Thời gian: ${seconds}s${hopNote}*`;
 }
 
 function loadPanelHtml(): string {
@@ -346,7 +350,7 @@ async function buildUnifiedStatusPayload(
         }
         entry.quota = await codexRunner.fetchAccountQuota(
           rec,
-          refreshQuota || verifyLive
+          verifyLive ? false : refreshQuota
         );
       })
     );
@@ -376,6 +380,7 @@ async function buildUnifiedStatusPayload(
 
   return {
     ...refreshedCodex,
+    activeSessionCount: codexRunner.getActiveSessionCount(),
     activeProvider: multiState.activeProvider,
     claude: refreshedClaude,
     openaiCompat: refreshedCompat,
@@ -389,7 +394,7 @@ async function buildUnifiedStatusPayload(
 const mcpServer = new Server(
   {
     name: "chatgpt-codex",
-    version: "2.2.0",
+    version: "2.3.0",
   },
   {
     capabilities: {
@@ -526,6 +531,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               maximum: 600,
               default: 240,
             },
+            new_session: {
+              type: "boolean",
+              default: false,
+              description: "Đặt true để bắt đầu phiên hỏi mới (bỏ qua nối phiên cache cho Codex).",
+            },
           },
           required: ["prompt"],
         },
@@ -600,6 +610,8 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
                 "probe_account",
                 "set_strategy",
                 "set_default_model",
+                "set_reuse_sessions",
+                "reset_sessions",
                 "toggle_account",
                 "clear_cooldown",
                 "remove_account",
@@ -755,6 +767,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         account: parsed.account,
         imagePaths: parsed.image_paths,
         timeoutSeconds: parsed.timeout_seconds,
+        newSession: parsed.new_session,
       });
       return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
     }
@@ -813,6 +826,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             parsed.model
           );
           codexRunner.invalidateQuotaCache(targetAlias);
+          codexRunner.resetSessions(targetAlias);
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: JSON.stringify(launch, null, 2) }],
@@ -846,7 +860,6 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
           const rec = state.accounts.find((a) => a.alias === normalized);
           if (!rec) throw new Error(`Không tìm thấy tài khoản Codex '${normalized}'.`);
           const live = await codexRunner.probeAccountLive(rec, state.defaultModel);
-          codexRunner.invalidateQuotaCache(normalized);
           const fresh = await buildUnifiedStatusPayload(false, false);
           const entry = fresh.accounts.find((a) => a.alias === normalized);
           if (entry) {
@@ -897,11 +910,55 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             structuredContent: fresh,
           };
         }
+        case "set_reuse_sessions": {
+          if (typeof parsed.enabled !== "boolean") {
+            throw new Error("Cần truyền 'enabled' (true/false).");
+          }
+          const updated = poolManager.setReuseSessions(parsed.enabled);
+          if (!parsed.enabled) {
+            codexRunner.resetSessions();
+          }
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [
+              {
+                type: "text",
+                text: updated.reuseSessions
+                  ? "Đã bật giữ phiên Codex (nối phiên ăn cache 80–95%)."
+                  : "Đã tắt giữ phiên Codex (mỗi lượt mở phiên mới).",
+              },
+            ],
+            structuredContent: fresh,
+          };
+        }
+        case "reset_sessions": {
+          const targetAlias =
+            parsed.alias && parsed.alias.trim().length > 0
+              ? AccountPoolManager.validateAlias(parsed.alias)
+              : undefined;
+          const cleared = codexRunner.resetSessions(targetAlias);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  cleared > 0
+                    ? `Đã tạo phiên mới (đóng ${cleared} phiên lưu tạm).`
+                    : "Sẵn sàng mở phiên hội thoại mới.",
+              },
+            ],
+            structuredContent: fresh,
+          };
+        }
         case "toggle_account": {
           if (!parsed.alias || typeof parsed.enabled !== "boolean") {
             throw new Error("Cần truyền đủ 'alias' và 'enabled'.");
           }
           const toggled = poolManager.toggleAccount(parsed.alias, parsed.enabled);
+          if (!parsed.enabled) {
+            codexRunner.resetSessions(toggled.alias);
+          }
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [
@@ -931,6 +988,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
           if (!parsed.alias) throw new Error("Cần truyền 'alias'.");
           const removed = poolManager.removeAccount(parsed.alias);
           codexRunner.invalidateQuotaCache(removed.alias);
+          codexRunner.resetSessions(removed.alias);
           const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: `Đã gỡ tài khoản Codex '${removed.alias}'.` }],
@@ -1191,7 +1249,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function bootstrapServer(): Promise<void> {
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  console.error("Codex, Claude & Multi-Provider MCP App Server v2.2.0 running on stdio.");
+  console.error("Codex, Claude & Multi-Provider MCP App Server v2.3.0 running on stdio.");
 }
 
 bootstrapServer().catch((fatalErr: unknown) => {

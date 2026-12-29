@@ -662,6 +662,46 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
         claude: { accounts: Array<{ alias: string; label: string }> };
       };
       assert.strictEqual(renameClaudeData.claude.accounts[0]?.label, "Claude Main");
+
+      // Verify ListTools action schema parity: session controls belong strictly to codex_account_manage
+      const codexTool = listedTools.tools.find((t) => t.name === "codex_account_manage");
+      const claudeTool = listedTools.tools.find((t) => t.name === "claude_account_manage");
+      const codexActions = (
+        codexTool?.inputSchema as { properties?: { action?: { enum?: string[] } } }
+      )?.properties?.action?.enum ?? [];
+      const claudeActions = (
+        claudeTool?.inputSchema as { properties?: { action?: { enum?: string[] } } }
+      )?.properties?.action?.enum ?? [];
+      assert.strictEqual(codexActions.includes("set_reuse_sessions"), true);
+      assert.strictEqual(codexActions.includes("reset_sessions"), true);
+      assert.strictEqual(claudeActions.includes("set_reuse_sessions"), false);
+      assert.strictEqual(claudeActions.includes("reset_sessions"), false);
+
+      const disableSesResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "set_reuse_sessions", enabled: false },
+      });
+      assert.notStrictEqual(disableSesResp.isError, true);
+      assert.strictEqual(
+        (disableSesResp.structuredContent as { reuseSessions?: boolean }).reuseSessions,
+        false
+      );
+
+      const enableSesResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "set_reuse_sessions", enabled: true },
+      });
+      assert.notStrictEqual(enableSesResp.isError, true);
+      assert.strictEqual(
+        (enableSesResp.structuredContent as { reuseSessions?: boolean }).reuseSessions,
+        true
+      );
+
+      const resetSesResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "reset_sessions" },
+      });
+      assert.notStrictEqual(resetSesResp.isError, true);
     } finally {
       await client.close();
     }

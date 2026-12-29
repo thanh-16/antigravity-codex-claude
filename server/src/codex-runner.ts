@@ -50,6 +50,9 @@ export interface RawProcessOutcome {
   stderrText: string;
   lastMessageText: string | null;
   tokenUsage?: TokenUsageMetrics;
+  lastTurnUsage?: TokenUsageMetrics | null;
+  turnCompletedCount?: number;
+  threadId?: string | null;
   didTimeout: boolean;
 }
 
@@ -68,10 +71,72 @@ export type CodexQuotaFetcherFn = (
   invocation: CodexQuotaFetchInvocation
 ) => Promise<AccountQuotaSnapshot | null>;
 
+export interface CodexAppServerProbeResult {
+  status: "OK" | "AUTH_EXPIRED" | "RATE_LIMIT" | "ERROR";
+  detail: string;
+  quota: AccountQuotaSnapshot | null;
+}
+
+export type CodexAppServerProberFn = (
+  invocation: CodexQuotaFetchInvocation
+) => Promise<CodexAppServerProbeResult>;
+
 const MAX_CAPTURED_STREAM_CHARS = 512 * 1024;
 const QUOTA_CACHE_TTL_MS = 60_000;
 const QUOTA_ERROR_CACHE_TTL_MS = 15_000;
+const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+const SESSION_MAX_TURNS = 20;
+const SESSION_MAX_ENTRIES = 32;
+const SAFE_THREAD_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{5,127}$/;
+const APP_SERVER_AUTH_ERROR_RE =
+  /auth|login|unauthoriz|401|expired|refresh_token|sign.?in/i;
+const APP_SERVER_RATE_LIMIT_RE =
+  /\b429\b|too many requests|rate[_\s-]?limit(?:ed|\s+exceeded|\s+reached)|quota\s+exceeded|usage\s+limit/i;
 const activeRunnerChildren = new Set<ChildProcess>();
+
+function hasNonZeroUsage(usage: TokenUsageMetrics | null | undefined): boolean {
+  if (!usage) return false;
+  return (
+    usage.inputTokens > 0 ||
+    usage.outputTokens > 0 ||
+    usage.cachedInputTokens > 0 ||
+    usage.cacheWriteInputTokens > 0 ||
+    usage.reasoningOutputTokens > 0
+  );
+}
+
+export function computeIncrementalTokenUsage(
+  raw: TokenUsageMetrics,
+  prev: TokenUsageMetrics | null
+): TokenUsageMetrics {
+  if (!prev) {
+    return raw;
+  }
+  if (raw.inputTokens < prev.inputTokens || raw.outputTokens < prev.outputTokens) {
+    return raw;
+  }
+  const inputTokens = Math.max(0, raw.inputTokens - prev.inputTokens);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    Math.max(0, raw.cachedInputTokens - prev.cachedInputTokens)
+  );
+  const cacheWriteInputTokens = Math.max(
+    0,
+    raw.cacheWriteInputTokens - prev.cacheWriteInputTokens
+  );
+  const outputTokens = Math.max(0, raw.outputTokens - prev.outputTokens);
+  const reasoningOutputTokens = Math.min(
+    outputTokens,
+    Math.max(0, raw.reasoningOutputTokens - prev.reasoningOutputTokens)
+  );
+  return {
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+  };
+}
 
 function parseRateLimitWindow(raw: unknown): RateLimitWindowSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
@@ -208,9 +273,32 @@ export function parseCodexQuotaPayload(
   };
 }
 
-export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
+function extractRpcErrorMessage(errObj: unknown): string {
+  if (!errObj || typeof errObj !== "object") {
+    return "RPC error";
+  }
+  const obj = errObj as { message?: unknown; code?: unknown };
+  const msg = typeof obj.message === "string" ? obj.message.trim() : "";
+  const code = typeof obj.code === "number" ? ` (code ${obj.code})` : "";
+  return stripAnsiCodes(`${msg || "RPC error"}${code}`).slice(0, 160);
+}
+
+function formatPlanShort(planType: string | null): string | null {
+  if (!planType) return null;
+  const lower = planType.toLowerCase();
+  if (lower === "team") return "Team";
+  if (lower === "business") return "Business";
+  if (lower === "plus") return "Plus";
+  if (lower === "pro") return "Pro";
+  if (lower === "enterprise") return "Enterprise";
+  if (lower === "free") return "Free";
+  return planType;
+}
+
+export const defaultCodexAppServerProbe: CodexAppServerProberFn = async (
   invocation: CodexQuotaFetchInvocation
-): Promise<AccountQuotaSnapshot | null> => {
+): Promise<CodexAppServerProbeResult> => {
+  const startMs = Date.now();
   const childEnv: NodeJS.ProcessEnv = buildFilteredChildEnv("codex", {
     CODEX_HOME: invocation.codexHomePath,
   });
@@ -223,8 +311,13 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
     'cli_auth_credentials_store="file"',
   ];
 
-  return await new Promise<AccountQuotaSnapshot | null>((resolve) => {
+  return await new Promise<CodexAppServerProbeResult>((resolve) => {
     let isSettled = false;
+    let didTimeout = false;
+    let spawnErrorMsg: string | null = null;
+    let initErrorMsg: string | null = null;
+    let accountErrorMsg: string | null = null;
+    let rateLimitsErrorMsg: string | null = null;
     let pendingLine = "";
     const decoder = new StringDecoder("utf8");
     let accountResult: unknown = undefined;
@@ -243,6 +336,115 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
     });
 
     activeRunnerChildren.add(child);
+    const untrackChild = (): void => {
+      activeRunnerChildren.delete(child);
+    };
+    child.once("exit", untrackChild);
+    child.once("close", untrackChild);
+    child.once("error", untrackChild);
+
+    const buildProbeOutcome = (): CodexAppServerProbeResult => {
+      const elapsed = `${((Date.now() - startMs) / 1000).toFixed(1)}s`;
+      const quota = parseCodexQuotaPayload(
+        accountResult,
+        rateLimitsResult,
+        usageResult,
+        new Date()
+      );
+
+      if (spawnErrorMsg) {
+        return { status: "ERROR", detail: spawnErrorMsg, quota: null };
+      }
+      if (didTimeout && !(gotAccount && gotRateLimits)) {
+        return {
+          status: "ERROR",
+          detail: "Hết thời gian chờ kết nối máy chủ OpenAI.",
+          quota,
+        };
+      }
+      if (initErrorMsg) {
+        return { status: "ERROR", detail: initErrorMsg, quota: null };
+      }
+
+      const accWrapper =
+        accountResult && typeof accountResult === "object"
+          ? (accountResult as {
+              account?: Record<string, unknown> | null;
+              requiresOpenaiAuth?: unknown;
+            })
+          : null;
+      const hasLoggedInAccount = Boolean(accWrapper?.account);
+      const authMissing =
+        (gotAccount && !hasLoggedInAccount && accWrapper?.requiresOpenaiAuth === true) ||
+        (rateLimitsErrorMsg !== null && APP_SERVER_AUTH_ERROR_RE.test(rateLimitsErrorMsg)) ||
+        (accountErrorMsg !== null && APP_SERVER_AUTH_ERROR_RE.test(accountErrorMsg));
+
+      if (authMissing) {
+        return {
+          status: "AUTH_EXPIRED",
+          detail: "Phiên đăng nhập chưa hợp lệ hoặc đã hết hạn. Cần đăng nhập lại.",
+          quota: null,
+        };
+      }
+
+      if (
+        gotAccount &&
+        hasLoggedInAccount &&
+        rateLimitsErrorMsg !== null &&
+        /method not found|-32601/i.test(rateLimitsErrorMsg)
+      ) {
+        return {
+          status: "OK",
+          detail: `Sẵn sàng (0 token · ${elapsed})`,
+          quota,
+        };
+      }
+
+      const creditsAllowUsage =
+        quota !== null &&
+        (quota.unlimitedCredits ||
+          (quota.hasCredits && quota.ordinaryUsageAllowed));
+      const windowExhausted =
+        quota !== null &&
+        !creditsAllowUsage &&
+        (quota.primary?.remainingPercent === 0 ||
+          quota.secondary?.remainingPercent === 0);
+
+      const isRateLimited =
+        (rateLimitsErrorMsg !== null && APP_SERVER_RATE_LIMIT_RE.test(rateLimitsErrorMsg)) ||
+        (quota !== null && (!quota.ordinaryUsageAllowed || windowExhausted));
+
+      if (isRateLimited) {
+        const primaryNote = quota?.primary
+          ? `5 giờ còn ${quota.primary.remainingPercent}%`
+          : "đã chạm giới hạn";
+        return {
+          status: "RATE_LIMIT",
+          detail: `Chạm hạn mức OpenAI (${primaryNote}, 0 token · ${elapsed})`,
+          quota,
+        };
+      }
+
+      if (gotAccount && hasLoggedInAccount && gotRateLimits && !rateLimitsErrorMsg) {
+        const plan = formatPlanShort(quota?.planType ?? null);
+        const parts: string[] = [];
+        if (plan) parts.push(plan);
+        if (quota?.primary) parts.push(`5h còn ${quota.primary.remainingPercent}%`);
+        if (quota?.secondary) parts.push(`7d còn ${quota.secondary.remainingPercent}%`);
+        parts.push("0 token", elapsed);
+        return {
+          status: "OK",
+          detail: `Sẵn sàng (${parts.join(" · ")})`,
+          quota,
+        };
+      }
+
+      const errDetail =
+        rateLimitsErrorMsg ??
+        accountErrorMsg ??
+        "Không đọc được trạng thái tài khoản từ codex app-server.";
+      return { status: "ERROR", detail: errDetail, quota };
+    };
 
     const processLine = (rawLine: string): boolean => {
       const line = rawLine.trim();
@@ -255,6 +457,7 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
         };
         if (msg.id === 1) {
           if (msg.error || !child.stdin || child.stdin.destroyed) {
+            if (msg.error) initErrorMsg = extractRpcErrorMessage(msg.error);
             finish(false);
             return true;
           }
@@ -277,10 +480,12 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
           }
         } else if (msg.id === 2) {
           gotAccount = true;
-          if (!msg.error) accountResult = msg.result;
+          if (msg.error) accountErrorMsg = extractRpcErrorMessage(msg.error);
+          else accountResult = msg.result;
         } else if (msg.id === 3) {
           gotRateLimits = true;
-          if (!msg.error) rateLimitsResult = msg.result;
+          if (msg.error) rateLimitsErrorMsg = extractRpcErrorMessage(msg.error);
+          else rateLimitsResult = msg.result;
         } else if (msg.id === 4) {
           gotUsage = true;
           if (!msg.error) usageResult = msg.result;
@@ -300,7 +505,6 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
       if (isSettled) return;
       isSettled = true;
       clearTimeout(timeoutHandle);
-      activeRunnerChildren.delete(child);
 
       if (child.exitCode === null && child.signalCode === null) {
         if (forceKill) {
@@ -319,14 +523,15 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
             clearTimeout(graceTimer);
           });
         }
+      } else {
+        activeRunnerChildren.delete(child);
       }
 
-      resolve(
-        parseCodexQuotaPayload(accountResult, rateLimitsResult, usageResult, new Date())
-      );
+      resolve(buildProbeOutcome());
     };
 
     const timeoutHandle = setTimeout(() => {
+      didTimeout = true;
       finish(true);
     }, invocation.timeoutMs);
 
@@ -339,10 +544,6 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
 
     child.stdout?.on("data", (chunk: Buffer) => {
       pendingLine += decoder.write(chunk);
-      if (pendingLine.length > MAX_CAPTURED_STREAM_CHARS) {
-        pendingLine = "";
-        return;
-      }
 
       let newlineIdx = pendingLine.indexOf("\n");
       while (newlineIdx !== -1) {
@@ -353,9 +554,17 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
         }
         newlineIdx = pendingLine.indexOf("\n");
       }
+
+      if (pendingLine.length > MAX_CAPTURED_STREAM_CHARS) {
+        pendingLine = "";
+      }
     });
 
-    child.on("error", () => {
+    child.on("error", (spawnErr) => {
+      spawnErrorMsg = `Không khởi chạy được codex app-server: ${spawnErr.message}`.slice(
+        0,
+        160
+      );
       finish(false);
     });
 
@@ -375,7 +584,7 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "chatgpt-codex-mcp-bridge", version: "2.2.0" },
+            clientInfo: { name: "chatgpt-codex-mcp-bridge", version: "2.3.0" },
             capabilities: { experimentalApi: true },
           },
         })}\n`
@@ -384,6 +593,13 @@ export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
       finish(false);
     }
   });
+};
+
+export const defaultCodexQuotaFetcher: CodexQuotaFetcherFn = async (
+  invocation: CodexQuotaFetchInvocation
+): Promise<AccountQuotaSnapshot | null> => {
+  const probe = await defaultCodexAppServerProbe(invocation);
+  return probe.quota;
 };
 
 function appendCappedText(existing: string, incoming: string): string {
@@ -396,7 +612,10 @@ function appendCappedText(existing: string, incoming: string): string {
 
 export interface ParsedJsonlAccumulator {
   tokenUsage: TokenUsageMetrics;
+  lastTurnUsage?: TokenUsageMetrics | null;
+  turnCompletedCount?: number;
   lastAgentMessage: string | null;
+  threadId?: string | null;
 }
 
 export function applyCodexJsonlLine(
@@ -409,6 +628,7 @@ export function applyCodexJsonlLine(
   }
   let event: {
     type?: string;
+    thread_id?: string;
     usage?: {
       input_tokens?: number;
       cached_input_tokens?: number;
@@ -428,18 +648,30 @@ export function applyCodexJsonlLine(
     return;
   }
 
+  if (
+    event.type === "thread.started" &&
+    typeof event.thread_id === "string" &&
+    SAFE_THREAD_ID_REGEX.test(event.thread_id.trim())
+  ) {
+    acc.threadId = event.thread_id.trim();
+    return;
+  }
+
   if (event.type === "turn.completed" && event.usage) {
     const safeInt = (val: unknown): number =>
       typeof val === "number" && Number.isFinite(val) && val >= 0
         ? Math.round(val)
         : 0;
-    acc.tokenUsage = addTokenUsage(acc.tokenUsage, {
+    const turnUsage: TokenUsageMetrics = {
       inputTokens: safeInt(event.usage.input_tokens),
       cachedInputTokens: safeInt(event.usage.cached_input_tokens),
       cacheWriteInputTokens: safeInt(event.usage.cache_write_input_tokens),
       outputTokens: safeInt(event.usage.output_tokens),
       reasoningOutputTokens: safeInt(event.usage.reasoning_output_tokens),
-    });
+    };
+    acc.tokenUsage = addTokenUsage(acc.tokenUsage, turnUsage);
+    acc.lastTurnUsage = turnUsage;
+    acc.turnCompletedCount = (acc.turnCompletedCount ?? 0) + 1;
     return;
   }
 
@@ -517,7 +749,10 @@ export const defaultProcessExecutor: ProcessExecutorFn = async (
     let pendingStdoutLine = "";
     const jsonlAcc: ParsedJsonlAccumulator = {
       tokenUsage: createZeroTokenUsage(),
+      lastTurnUsage: null,
+      turnCompletedCount: 0,
       lastAgentMessage: null,
+      threadId: null,
     };
     let didTimeout = false;
     let isSettled = false;
@@ -605,6 +840,9 @@ export const defaultProcessExecutor: ProcessExecutorFn = async (
         stderrText,
         lastMessageText,
         tokenUsage: jsonlAcc.tokenUsage,
+        lastTurnUsage: jsonlAcc.lastTurnUsage ?? null,
+        turnCompletedCount: jsonlAcc.turnCompletedCount ?? 0,
+        threadId: jsonlAcc.threadId ?? null,
         didTimeout,
       });
     };
@@ -643,13 +881,26 @@ const ALLOWED_IMAGE_EXTENSIONS = new Set([
 ]);
 const MIN_REMAINING_ATTEMPT_MS = 2000;
 
+interface CodexSessionEntry {
+  threadId: string;
+  accountAlias: string;
+  workspaceKey: string;
+  model: string;
+  authMtimeMs: number;
+  turnCount: number;
+  lastUsedAtMs: number;
+  lastCumulativeUsage: TokenUsageMetrics;
+}
+
 export class CodexRunner {
   private readonly pool: AccountPoolManager;
   private readonly executor: ProcessExecutorFn;
   private readonly customBinaryPath?: string;
   private readonly getExtraProtectedDirs: () => string[];
   private readonly quotaFetcher: CodexQuotaFetcherFn;
+  private readonly appServerProber: CodexAppServerProberFn;
   private readonly accountQueues = new Map<string, Promise<void>>();
+  private readonly sessions = new Map<string, CodexSessionEntry>();
   private quotaGlobalEpoch = 0;
   private readonly aliasQuotaEpoch = new Map<string, number>();
   private readonly quotaCache = new Map<
@@ -670,13 +921,96 @@ export class CodexRunner {
     executor: ProcessExecutorFn = defaultProcessExecutor,
     customBinaryPath?: string,
     getExtraProtectedDirs: () => string[] = () => [],
-    quotaFetcher: CodexQuotaFetcherFn = defaultCodexQuotaFetcher
+    quotaFetcher: CodexQuotaFetcherFn = defaultCodexQuotaFetcher,
+    appServerProber: CodexAppServerProberFn = defaultCodexAppServerProbe
   ) {
     this.pool = pool;
     this.executor = executor;
     this.customBinaryPath = customBinaryPath;
     this.getExtraProtectedDirs = getExtraProtectedDirs;
     this.quotaFetcher = quotaFetcher;
+    this.appServerProber = appServerProber;
+  }
+
+  private buildSessionKey(
+    alias: string,
+    canonicalWorkspace: string,
+    model: string
+  ): string {
+    return JSON.stringify([alias, canonicalWorkspace, model]);
+  }
+
+  private clearWorkspaceSessions(canonicalWorkspace: string): void {
+    for (const [key, entry] of this.sessions.entries()) {
+      if (entry.workspaceKey === canonicalWorkspace) {
+        this.sessions.delete(key);
+      }
+    }
+  }
+
+  private pruneExpiredSessions(nowMs: number = Date.now()): void {
+    for (const [key, entry] of this.sessions.entries()) {
+      if (
+        nowMs - entry.lastUsedAtMs >= SESSION_IDLE_TTL_MS ||
+        entry.turnCount >= SESSION_MAX_TURNS
+      ) {
+        this.sessions.delete(key);
+      }
+    }
+  }
+
+  public getActiveSessionCount(nowMs: number = Date.now()): number {
+    this.pruneExpiredSessions(nowMs);
+    return this.sessions.size;
+  }
+
+  public resetSessions(alias?: string): number {
+    if (!alias) {
+      const count = this.sessions.size;
+      this.sessions.clear();
+      return count;
+    }
+    let cleared = 0;
+    for (const [key, entry] of this.sessions.entries()) {
+      if (entry.accountAlias === alias) {
+        this.sessions.delete(key);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  private getReusableSession(
+    alias: string,
+    canonicalWorkspace: string,
+    model: string,
+    authMtimeMs: number,
+    nowMs: number = Date.now()
+  ): CodexSessionEntry | null {
+    this.pruneExpiredSessions(nowMs);
+    const key = this.buildSessionKey(alias, canonicalWorkspace, model);
+    const entry = this.sessions.get(key);
+    if (!entry) return null;
+    if (entry.authMtimeMs !== authMtimeMs) {
+      this.sessions.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  private saveSessionEntry(entry: CodexSessionEntry): void {
+    const key = this.buildSessionKey(
+      entry.accountAlias,
+      entry.workspaceKey,
+      entry.model
+    );
+    this.sessions.delete(key);
+    this.sessions.set(key, entry);
+    while (this.sessions.size > SESSION_MAX_ENTRIES) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (!oldestKey) break;
+      this.sessions.delete(oldestKey);
+    }
   }
 
   private getQuotaGeneration(alias: string): number {
@@ -958,12 +1292,25 @@ export class CodexRunner {
       requestedEffort: options.reasoningEffort,
       workingDir: validWorkspace,
       timeoutMs,
-      buildArgs: (effectiveModel, effectiveEffort, outputFilePath) => {
+      newSession: options.newSession === true,
+      allowSessionReuse: activityKind === "ask",
+      buildArgs: (
+        effectiveModel,
+        effectiveEffort,
+        outputFilePath,
+        sessionMode
+      ) => {
         const args: string[] = [
           "exec",
           "-s",
           "read-only",
-          "--ephemeral",
+        ];
+
+        if (sessionMode.kind === "ephemeral") {
+          args.push("--ephemeral");
+        }
+
+        args.push(
           "--ignore-user-config",
           "--skip-git-repo-check",
           "--json",
@@ -976,14 +1323,21 @@ export class CodexRunner {
           "-c",
           `model_reasoning_effort="${effectiveEffort}"`,
           "-o",
-          outputFilePath,
-        ];
+          outputFilePath
+        );
 
         for (const imgPath of validImages) {
-          args.push("-i", imgPath);
+          args.push(`--image=${imgPath}`);
         }
 
-        args.push("-");
+        if (sessionMode.kind === "resume") {
+          if (!SAFE_THREAD_ID_REGEX.test(sessionMode.threadId)) {
+            throw new Error("Mã phiên Codex (thread_id) không hợp lệ.");
+          }
+          args.push("resume", sessionMode.threadId, "-");
+        } else {
+          args.push("-");
+        }
         return { cliArgs: args, stdinPrompt: promptText };
       },
     });
@@ -1059,114 +1413,77 @@ export class CodexRunner {
 
   public async probeAccountLive(
     account: AccountRecord,
-    defaultModel: string
+    _defaultModel?: string
   ): Promise<{
     status: "OK" | "AUTH_EXPIRED" | "RATE_LIMIT" | "ERROR";
     detail: string;
   }> {
     if (!AccountPoolManager.hasAuthFileOnDisk(account.codexHomePath)) {
+      this.invalidateQuotaCache(account.alias);
+      this.resetSessions(account.alias);
       return {
         status: "AUTH_EXPIRED",
         detail: "Chưa có tệp phiên đăng nhập (auth.json).",
       };
     }
 
+    const authMtimeMs = AccountPoolManager.getAuthFileMtimeMs(account.codexHomePath);
+    if (authMtimeMs === null) {
+      return {
+        status: "AUTH_EXPIRED",
+        detail: "Không đọc được tệp phiên đăng nhập (auth.json).",
+      };
+    }
+
     const execSpec = this.getExecutableSpec();
-    const rawCandidateModel =
-      account.preferredModel ?? (defaultModel || "gpt-6-luna");
-    const probeModel = SAFE_MODEL_REGEX.test(rawCandidateModel)
-      ? rawCandidateModel
-      : "gpt-6-luna";
-    const isolatedWorkingDir = getIsolatedFallbackWorkingDir();
+    const attemptStartMs = Date.now();
+    this.invalidateQuotaCache(account.alias);
+    const requestGeneration = this.getQuotaGeneration(account.alias);
 
-    return await this.runWithAccountLock(account.alias, async () => {
-      const attemptStartMs = Date.now();
-      const outputFilePath = path.join(
-        os.tmpdir(),
-        `codex-probe-${crypto.randomUUID()}.txt`
-      );
-
-      const outcome = await this.executor({
-        executablePath: execSpec.executablePath,
-        prefixArgs: execSpec.prefixArgs,
-        codexHomePath: account.codexHomePath,
-        workingDir: isolatedWorkingDir,
-        outputFilePath,
-        stdinPrompt: "Reply with the exact word OK.",
-        timeoutMs: 25000,
-        cliArgs: [
-          "exec",
-          "-s",
-          "read-only",
-          "--ephemeral",
-          "--ignore-user-config",
-          "--skip-git-repo-check",
-          "--json",
-          "-C",
-          isolatedWorkingDir,
-          "-m",
-          probeModel,
-          "-c",
-          'cli_auth_credentials_store="file"',
-          "-c",
-          'model_reasoning_effort="low"',
-          "-o",
-          outputFilePath,
-          "-",
-        ],
-      });
-
-      const durationMs = Date.now() - attemptStartMs;
-      const usage = outcome.tokenUsage ?? createZeroTokenUsage();
-
-      if (outcome.exitCode === 0) {
-        this.invalidateQuotaCache(account.alias);
-        this.pool.recordSuccess(account.alias, new Date(), {
-          model: probeModel,
-          reasoningEffort: "low",
-          kind: "probe",
-          durationMs,
-          usage,
-          note: "Kiểm tra kết nối sống OK",
-        });
-        return {
-          status: "OK" as const,
-          detail: `Kết nối tốt (${probeModel}, ${(durationMs / 1000).toFixed(1)}s)`,
-        };
-      }
-
-      const combined = `${outcome.stdoutText}\n${outcome.stderrText}`;
-      const failure = classifyCodexFailure(
-        combined,
-        outcome.exitCode,
-        outcome.didTimeout
-      );
-      if (failure.kind === "AUTH_EXPIRED" || failure.kind === "RATE_LIMIT") {
-        this.invalidateQuotaCache(account.alias);
-      }
-      this.pool.recordFailure(
-        account.alias,
-        failure.kind,
-        failure.summary,
-        new Date(),
-        attemptStartMs,
-        {
-          model: probeModel,
-          reasoningEffort: "low",
-          kind: "probe",
-          durationMs,
-          usage,
-        }
-      );
-
-      if (failure.kind === "AUTH_EXPIRED") {
-        return { status: "AUTH_EXPIRED" as const, detail: failure.summary };
-      }
-      if (failure.kind === "RATE_LIMIT") {
-        return { status: "RATE_LIMIT" as const, detail: failure.summary };
-      }
-      return { status: "ERROR" as const, detail: failure.summary };
+    const probe = await this.appServerProber({
+      executablePath: execSpec.executablePath,
+      prefixArgs: execSpec.prefixArgs,
+      codexHomePath: account.codexHomePath,
+      timeoutMs: 8000,
     });
+
+    if (this.getQuotaGeneration(account.alias) === requestGeneration) {
+      this.quotaCache.set(account.alias, {
+        mtimeMs: authMtimeMs,
+        fetchedAtMs: Date.now(),
+        quota: probe.quota,
+      });
+    }
+
+    if (probe.status === "OK") {
+      this.pool.recordHealthCheckOk(account.alias, new Date());
+      return { status: "OK", detail: probe.detail };
+    }
+
+    if (probe.status === "AUTH_EXPIRED") {
+      this.resetSessions(account.alias);
+      this.pool.recordHealthCheckIssue(
+        account.alias,
+        "AUTH_EXPIRED",
+        probe.detail,
+        new Date(),
+        attemptStartMs
+      );
+      return { status: "AUTH_EXPIRED", detail: probe.detail };
+    }
+
+    if (probe.status === "RATE_LIMIT") {
+      this.pool.recordHealthCheckIssue(
+        account.alias,
+        "RATE_LIMIT",
+        probe.detail,
+        new Date(),
+        attemptStartMs
+      );
+      return { status: "RATE_LIMIT", detail: probe.detail };
+    }
+
+    return { status: "ERROR", detail: probe.detail };
   }
 
   private async executeWithFailover(params: {
@@ -1176,10 +1493,16 @@ export class CodexRunner {
     requestedEffort?: ReasoningEffort;
     workingDir: string;
     timeoutMs: number;
+    newSession?: boolean;
+    allowSessionReuse?: boolean;
     buildArgs: (
       effectiveModel: string,
       effectiveEffort: ReasoningEffort,
-      outputFilePath: string
+      outputFilePath: string,
+      sessionMode:
+        | { kind: "ephemeral" }
+        | { kind: "new_persistent" }
+        | { kind: "resume"; threadId: string }
     ) => { cliArgs: string[]; stdinPrompt: string | null };
   }): Promise<CodexRunSuccess> {
     const execSpec = this.getExecutableSpec();
@@ -1195,6 +1518,14 @@ export class CodexRunner {
     const validatedExplicitModel = isExplicitModel
       ? this.assertSafeModelSlug(params.requestedModel!)
       : null;
+
+    const enablePersistentSession =
+      params.allowSessionReuse === true && state.reuseSessions !== false;
+    const canonicalWorkspace = canonicalizePathForComparison(params.workingDir);
+
+    if (enablePersistentSession && params.newSession && !params.requestedAccount) {
+      this.clearWorkspaceSessions(canonicalWorkspace);
+    }
 
     const overallDeadlineMs = Date.now() + params.timeoutMs;
     const failoverHops: FailoverHop[] = [];
@@ -1217,42 +1548,166 @@ export class CodexRunner {
         candidate.alias,
         async () => {
           const attemptStartMs = Date.now();
+          const authMtimeMs =
+            AccountPoolManager.getAuthFileMtimeMs(candidate.codexHomePath) ?? 0;
+
+          let existingSession: CodexSessionEntry | null = null;
+          if (enablePersistentSession) {
+            if (params.newSession) {
+              this.sessions.delete(
+                this.buildSessionKey(
+                  candidate.alias,
+                  canonicalWorkspace,
+                  primaryModel
+                )
+              );
+            } else {
+              existingSession = this.getReusableSession(
+                candidate.alias,
+                canonicalWorkspace,
+                primaryModel,
+                authMtimeMs
+              );
+            }
+          }
+
+          const initialSessionMode:
+            | { kind: "ephemeral" }
+            | { kind: "new_persistent" }
+            | { kind: "resume"; threadId: string } = !enablePersistentSession
+            ? { kind: "ephemeral" }
+            : existingSession
+              ? { kind: "resume", threadId: existingSession.threadId }
+              : { kind: "new_persistent" };
+
           const firstBudgetMs = Math.max(
             overallDeadlineMs - attemptStartMs,
             MIN_REMAINING_ATTEMPT_MS
           );
 
-          const firstTry = await this.invokeSingleAttempt({
+          let firstTry = await this.invokeSingleAttempt({
             execSpec,
             account: candidate,
             model: primaryModel,
             effort: effectiveEffort,
             workingDir: params.workingDir,
             timeoutMs: firstBudgetMs,
+            sessionMode: initialSessionMode,
             buildArgs: params.buildArgs,
           });
 
+          let usedResumedSession = initialSessionMode.kind === "resume";
+          let baseCumulativeUsage = existingSession?.lastCumulativeUsage ?? null;
+          let accumulatedDurationMs = firstTry.durationMs;
+
+          const getRawCumulative = (
+            attempt: { tokenUsage: TokenUsageMetrics; lastTurnUsage: TokenUsageMetrics | null }
+          ): TokenUsageMetrics =>
+            attempt.lastTurnUsage && hasNonZeroUsage(attempt.lastTurnUsage)
+              ? attempt.lastTurnUsage
+              : attempt.tokenUsage;
+
+          let accumulatedUsage = usedResumedSession
+            ? computeIncrementalTokenUsage(
+                getRawCumulative(firstTry),
+                baseCumulativeUsage
+              )
+            : firstTry.tokenUsage;
+
+          // Auto-recover cleanly if a resumed thread rollout was pruned/corrupted on disk
+          if (
+            !firstTry.isSuccess &&
+            initialSessionMode.kind === "resume" &&
+            (firstTry.failure.kind === "PROCESS_ERROR" ||
+              firstTry.failure.kind === "MODEL_UNSUPPORTED")
+          ) {
+            // Always evict broken session even if remaining timeout budget is too small to retry
+            this.sessions.delete(
+              this.buildSessionKey(
+                candidate.alias,
+                canonicalWorkspace,
+                primaryModel
+              )
+            );
+            existingSession = null;
+            usedResumedSession = false;
+            baseCumulativeUsage = null;
+
+            const remainingAfterResumeMs = overallDeadlineMs - Date.now();
+            if (remainingAfterResumeMs >= MIN_REMAINING_ATTEMPT_MS) {
+              const freshRetry = await this.invokeSingleAttempt({
+                execSpec,
+                account: candidate,
+                model: primaryModel,
+                effort: effectiveEffort,
+                workingDir: params.workingDir,
+                timeoutMs: remainingAfterResumeMs,
+                sessionMode: { kind: "new_persistent" },
+                buildArgs: params.buildArgs,
+              });
+              accumulatedDurationMs += freshRetry.durationMs;
+              accumulatedUsage = addTokenUsage(
+                accumulatedUsage,
+                freshRetry.tokenUsage
+              );
+              firstTry = freshRetry;
+            }
+          }
+
           if (firstTry.isSuccess) {
             this.invalidateQuotaCache(candidate.alias);
+            const rawCum = getRawCumulative(firstTry);
+            const incrementalUsage = usedResumedSession
+              ? computeIncrementalTokenUsage(rawCum, baseCumulativeUsage)
+              : accumulatedUsage;
+            const resolvedThreadId =
+              firstTry.threadId ?? existingSession?.threadId ?? null;
+
+            if (enablePersistentSession && resolvedThreadId) {
+              const nextBaseline = hasNonZeroUsage(rawCum)
+                ? rawCum
+                : (baseCumulativeUsage ?? createZeroTokenUsage());
+              this.saveSessionEntry({
+                threadId: resolvedThreadId,
+                accountAlias: candidate.alias,
+                workspaceKey: canonicalWorkspace,
+                model: primaryModel,
+                authMtimeMs,
+                turnCount: (existingSession?.turnCount ?? 0) + 1,
+                lastUsedAtMs: Date.now(),
+                lastCumulativeUsage: nextBaseline,
+              });
+            }
+
             this.pool.recordSuccess(candidate.alias, new Date(), {
               model: primaryModel,
               reasoningEffort: effectiveEffort,
               kind: params.activityKind,
-              durationMs: firstTry.durationMs,
-              usage: firstTry.tokenUsage,
+              durationMs: accumulatedDurationMs,
+              usage: incrementalUsage,
+              note: usedResumedSession ? "Nối phiên (cache)" : undefined,
             });
             return {
               kind: "SUCCESS" as const,
               outputText: firstTry.outputText,
               usedModel: primaryModel,
-              durationMs: firstTry.durationMs,
-              tokenUsage: firstTry.tokenUsage,
+              durationMs: accumulatedDurationMs,
+              tokenUsage: incrementalUsage,
+              resumedSession: usedResumedSession,
+              sessionThreadId: resolvedThreadId,
             };
           }
 
+          if (
+            usedResumedSession &&
+            existingSession &&
+            hasNonZeroUsage(getRawCumulative(firstTry))
+          ) {
+            existingSession.lastCumulativeUsage = getRawCumulative(firstTry);
+            existingSession.lastUsedAtMs = Date.now();
+          }
+
           let finalClassification = firstTry.failure;
-          let accumulatedDurationMs = firstTry.durationMs;
-          let accumulatedUsage = firstTry.tokenUsage;
 
           const remainingForDowngradeMs = overallDeadlineMs - Date.now();
           if (
@@ -1261,6 +1716,12 @@ export class CodexRunner {
             primaryModel !== TIER_FALLBACK_MODEL &&
             remainingForDowngradeMs >= MIN_REMAINING_ATTEMPT_MS
           ) {
+            const downgradeMode:
+              | { kind: "ephemeral" }
+              | { kind: "new_persistent" } = enablePersistentSession
+              ? { kind: "new_persistent" }
+              : { kind: "ephemeral" };
+
             const downgradeTry = await this.invokeSingleAttempt({
               execSpec,
               account: candidate,
@@ -1268,6 +1729,7 @@ export class CodexRunner {
               effort: effectiveEffort,
               workingDir: params.workingDir,
               timeoutMs: remainingForDowngradeMs,
+              sessionMode: downgradeMode,
               buildArgs: params.buildArgs,
             });
 
@@ -1279,6 +1741,18 @@ export class CodexRunner {
 
             if (downgradeTry.isSuccess) {
               this.invalidateQuotaCache(candidate.alias);
+              if (enablePersistentSession && downgradeTry.threadId) {
+                this.saveSessionEntry({
+                  threadId: downgradeTry.threadId,
+                  accountAlias: candidate.alias,
+                  workspaceKey: canonicalWorkspace,
+                  model: TIER_FALLBACK_MODEL,
+                  authMtimeMs,
+                  turnCount: 1,
+                  lastUsedAtMs: Date.now(),
+                  lastCumulativeUsage: downgradeTry.tokenUsage,
+                });
+              }
               this.pool.recordSuccess(candidate.alias, new Date(), {
                 model: TIER_FALLBACK_MODEL,
                 reasoningEffort: effectiveEffort,
@@ -1293,6 +1767,8 @@ export class CodexRunner {
                 usedModel: TIER_FALLBACK_MODEL,
                 durationMs: accumulatedDurationMs,
                 tokenUsage: accumulatedUsage,
+                resumedSession: false,
+                sessionThreadId: downgradeTry.threadId ?? null,
               };
             }
             finalClassification = downgradeTry.failure;
@@ -1303,6 +1779,9 @@ export class CodexRunner {
             finalClassification.kind === "RATE_LIMIT"
           ) {
             this.invalidateQuotaCache(candidate.alias);
+          }
+          if (finalClassification.kind === "AUTH_EXPIRED") {
+            this.resetSessions(candidate.alias);
           }
           this.pool.recordFailure(
             candidate.alias,
@@ -1334,6 +1813,8 @@ export class CodexRunner {
           reasoningEffort: effectiveEffort,
           durationMs: candidateOutcome.durationMs,
           tokenUsage: candidateOutcome.tokenUsage,
+          resumedSession: candidateOutcome.resumedSession,
+          sessionThreadId: candidateOutcome.sessionThreadId,
           failoverHops,
         };
       }
@@ -1372,10 +1853,18 @@ export class CodexRunner {
     effort: ReasoningEffort;
     workingDir: string;
     timeoutMs: number;
+    sessionMode:
+      | { kind: "ephemeral" }
+      | { kind: "new_persistent" }
+      | { kind: "resume"; threadId: string };
     buildArgs: (
       effectiveModel: string,
       effectiveEffort: ReasoningEffort,
-      outputFilePath: string
+      outputFilePath: string,
+      sessionMode:
+        | { kind: "ephemeral" }
+        | { kind: "new_persistent" }
+        | { kind: "resume"; threadId: string }
     ) => { cliArgs: string[]; stdinPrompt: string | null };
   }): Promise<
     | {
@@ -1383,12 +1872,15 @@ export class CodexRunner {
         outputText: string;
         durationMs: number;
         tokenUsage: TokenUsageMetrics;
+        lastTurnUsage: TokenUsageMetrics | null;
+        threadId: string | null;
       }
     | {
         isSuccess: false;
         failure: FailureClassification;
         durationMs: number;
         tokenUsage: TokenUsageMetrics;
+        lastTurnUsage: TokenUsageMetrics | null;
       }
   > {
     const startMs = Date.now();
@@ -1399,7 +1891,8 @@ export class CodexRunner {
     const { cliArgs, stdinPrompt } = params.buildArgs(
       params.model,
       params.effort,
-      outputFilePath
+      outputFilePath,
+      params.sessionMode
     );
 
     const outcome = await this.executor({
@@ -1415,6 +1908,7 @@ export class CodexRunner {
 
     const durationMs = Date.now() - startMs;
     const tokenUsage = outcome.tokenUsage ?? createZeroTokenUsage();
+    const lastTurnUsage = outcome.lastTurnUsage ?? null;
     const cleanStdout = stripAnsiCodes(outcome.stdoutText).trim();
     const finalReply = outcome.lastMessageText ?? cleanStdout;
 
@@ -1424,6 +1918,8 @@ export class CodexRunner {
         outputText: finalReply,
         durationMs,
         tokenUsage,
+        lastTurnUsage,
+        threadId: outcome.threadId ?? null,
       };
     }
 
@@ -1439,6 +1935,7 @@ export class CodexRunner {
       failure,
       durationMs,
       tokenUsage,
+      lastTurnUsage,
     };
   }
 
