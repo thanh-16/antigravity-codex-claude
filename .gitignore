@@ -1,0 +1,19 @@
+# Dependencies & build artifacts
+node_modules/
+server/node_modules/
+server/dist/
+server/dist-test/
+
+# Never commit local auth/session files if copied by mistake
+.codex/
+.codex-accounts/
+auth.json
+pool.json
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*

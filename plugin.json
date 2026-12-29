@@ -1,0 +1,21 @@
+{
+  "name": "chatgpt-codex",
+  "displayName": "ChatGPT & Codex Multi-Account Bridge",
+  "description": "Tích hợp trực tiếp dàn nhiều tài khoản ChatGPT (Business, Pro, Plus) kèm bảng điều khiển MCP App tương tác chọn Model (GPT-6.3-Astra, GPT-6.2-Sol...), theo dõi Token thực tế và review code chỉ-đọc ngay trong Antigravity.",
+  "version": "1.1.0",
+  "author": {
+    "name": "thanh-16",
+    "url": "https://github.com/thanh-16"
+  },
+  "homepage": "https://github.com/thanh-16/antigravity-chatgpt-codex",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thanh-16/antigravity-chatgpt-codex.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Mở bảng điều khiển ChatGPT & Codex để chọn model và xem lượng token",
+    "Kiểm tra kết nối sống dàn tài khoản ChatGPT trên máy",
+    "Nhờ ChatGPT (gpt-6.3-astra) review chéo các thay đổi chưa commit trong repo"
+  ]
+}

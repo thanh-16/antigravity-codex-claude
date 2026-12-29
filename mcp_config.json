@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "chatgpt-codex": {
+      "command": "node",
+      "args": [
+        "server/dist/index.js"
+      ],
+      "tools": {
+        "codex_panel": {
+          "eager": true
+        },
+        "codex_ask": {
+          "eager": true
+        },
+        "codex_review": {
+          "eager": true
+        },
+        "codex_accounts_status": {
+          "eager": true
+        },
+        "codex_account_manage": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
