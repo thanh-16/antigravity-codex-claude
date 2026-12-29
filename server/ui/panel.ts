@@ -26,17 +26,17 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
 const STRATEGY_ITEMS: Array<{ key: RoutingStrategy; label: string; hint: string }> = [
   {
     key: "auto-failover",
-    label: "Tự nhảy dự phòng",
+    label: "Dự phòng",
     hint: "Hết hạn mức 429 hoặc 401 ở acc hiện tại sẽ tự chuyển sang acc kế tiếp trong cùng câu hỏi.",
   },
   {
     key: "round-robin",
-    label: "Xoay vòng đều",
+    label: "Xoay vòng",
     hint: "Chia đều lần lượt từng câu hỏi qua tất cả các tài khoản đã đăng nhập.",
   },
   {
     key: "pinned",
-    label: "Cố định 1 acc",
+    label: "Cố định",
     hint: "Chỉ dùng đúng tài khoản bạn đang chọn trên thanh đỉnh, không tự nhảy sang acc khác.",
   },
 ];
@@ -282,7 +282,12 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
   brand.appendChild(mark);
 
   const copy = createEl("div", "brand-copy");
-  copy.appendChild(createEl("h1", "brand-title", "ChatGPT & Codex"));
+  const titleRow = createEl("div", "brand-title-row");
+  titleRow.append(
+    createEl("h1", "brand-title", "ChatGPT & Codex"),
+    createEl("span", "tag mono", "read-only")
+  );
+  copy.appendChild(titleRow);
   const versionText = snapshot.binary.detectedVersion?.replace(/^codex-cli\s+/i, "v") ?? "Codex";
   copy.appendChild(
     createEl(
@@ -296,7 +301,10 @@ function renderTopBar(snapshot: PanelSnapshotPayload): HTMLElement {
 
   const actions = createEl("div", "icon-actions");
 
-  const refreshBtn = createEl("button", "btn btn-icon");
+  const refreshBtn = createEl(
+    "button",
+    uiState.isBusy ? "btn btn-icon is-spinning" : "btn btn-icon"
+  );
   refreshBtn.title = "Làm mới trạng thái";
   refreshBtn.setAttribute("aria-label", "Làm mới trạng thái");
   refreshBtn.disabled = uiState.isBusy;
@@ -401,6 +409,22 @@ function renderMetricsStrip(snapshot: PanelSnapshotPayload): HTMLElement {
 
   strip.append(inCell, outCell, callCell);
   return strip;
+}
+
+function renderOverviewCard(snapshot: PanelSnapshotPayload): HTMLElement {
+  const overview = createEl("section", "overview-card");
+  overview.appendChild(renderQuickAccountBar(snapshot));
+  overview.appendChild(renderMetricsStrip(snapshot));
+
+  const cachePct = calcCacheRate(snapshot.totalUsage);
+  const meter = createEl("div", "cache-meter");
+  meter.title = `Prompt cache hit rate: ${cachePct}%`;
+  const fill = createEl("div", "cache-meter-fill");
+  fill.style.width = `${cachePct}%`;
+  meter.appendChild(fill);
+  overview.appendChild(meter);
+
+  return overview;
 }
 
 function renderNavTabs(snapshot: PanelSnapshotPayload): HTMLElement {
@@ -551,7 +575,7 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
   stratHead.appendChild(createEl("span", "field-label", "Điều phối khi dùng nhiều tài khoản"));
   stratGroup.appendChild(stratHead);
 
-  const stratSeg = createEl("div", "segmented");
+  const stratSeg = createEl("div", "segmented nowrap-3");
   for (const strat of STRATEGY_ITEMS) {
     const btn = createEl(
       "button",
@@ -923,8 +947,8 @@ function renderActivityTab(snapshot: PanelSnapshotPayload): HTMLElement {
 
     const right = createEl("div", "log-right");
     right.append(
-      createEl("span", row.status === "OK" ? "tag ok" : "tag err", row.status),
-      createEl("span", "log-sub mono", `${(row.durationMs / 1000).toFixed(1)}s`)
+      createEl("span", "log-sub mono", `${(row.durationMs / 1000).toFixed(1)}s`),
+      createEl("span", row.status === "OK" ? "tag ok" : "tag err", row.status)
     );
     item.appendChild(right);
     list.appendChild(item);
@@ -963,8 +987,7 @@ function renderApp(): void {
   }
 
   root.appendChild(renderTopBar(uiState.snapshot));
-  root.appendChild(renderQuickAccountBar(uiState.snapshot));
-  root.appendChild(renderMetricsStrip(uiState.snapshot));
+  root.appendChild(renderOverviewCard(uiState.snapshot));
   root.appendChild(renderNavTabs(uiState.snapshot));
 
   if (uiState.activeTab === "controls") {

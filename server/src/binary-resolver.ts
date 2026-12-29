@@ -108,7 +108,7 @@ function scanExtensionRoot(
 
 /**
  * Resolves a Windows npm .cmd shim to a direct shell-free executable spec
- * (either node.exe + codex.js or an underlying native codex.exe) so shell:true is NEVER used.
+ * (either node.exe + codex.js or an underlying native codex.exe) without ever spawning a shell.
  */
 export function resolveNpmShimWithoutShell(shimPath: string): DirectExecutableSpec | null {
   const lower = shimPath.toLowerCase();
@@ -281,7 +281,7 @@ export function resolveCodexBinary(customHomeDir?: string): ResolvedBinary {
 
   if (!resolvedResult) {
     throw new Error(
-      "Không tìm thấy tệp thực thi codex.exe trên máy. Hãy cài đặt qua 'npm install -g @openai/codex' hoặc cài extension chính thức OpenAI Codex trên VS Code / Antigravity."
+      "Không tìm thấy tệp thực thi OpenAI Codex CLI (codex / codex.exe) trên máy. Hãy cài đặt qua 'npm install -g @openai/codex' hoặc cài extension chính thức OpenAI Codex trên VS Code / Antigravity."
     );
   }
 
