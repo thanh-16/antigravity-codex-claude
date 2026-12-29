@@ -34,12 +34,12 @@ const htmlDocument = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ChatGPT &amp; Codex Control Panel</title>
+  <title>Codex · Claude · AI Bridge</title>
   <style>${safeInlineCss}</style>
 </head>
 <body>
   <div id="app" class="shell">
-    <div class="loading-box">Đang kết nối bảng điều khiển ChatGPT &amp; Codex...</div>
+    <div class="loading-box">Đang kết nối bảng điều khiển Codex · Claude · AI Bridge...</div>
   </div>
   <script>${safeInlineJs}</script>
 </body>

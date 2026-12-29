@@ -4,11 +4,17 @@ server/node_modules/
 server/dist/
 server/dist-test/
 
-# Never commit local auth/session files if copied by mistake
+# Never commit local auth/session/key files or backups
 .codex/
 .codex-accounts/
+.claude/
 auth.json
 pool.json
+providers.json
+.credentials.json
+credentials.json
+.claude.json
+*.bak
 .env
 .env.*
 

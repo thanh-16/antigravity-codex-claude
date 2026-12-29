@@ -1,50 +1,50 @@
-# Security Policy & Audit Report
+# Security Policy & Independent Red-Team Audit (`v2.0.0`)
 
-This document details the security architecture, threat model, and verification checklist for **ChatGPT & Codex Multi-Account Bridge (`chatgpt-codex`)** for Google Antigravity.
+This document describes the threat model, implemented defenses, and reproducible self-audit commands for **[antigravity-codex-claude](https://github.com/thanh-16/antigravity-codex-claude)** (`Codex · Claude · AI Bridge` for Google Antigravity).
 
 ---
 
-## 1. Non-Invasive Design (Zero Proxy / Zero Host Modification)
+## 1. Non-Invasive Architecture (Zero Proxy / Zero Host Tampering)
 
 Unlike unofficial BYOM proxy hacks, this plugin **never**:
-- Intercepts or redirects Antigravity network traffic (does **not** touch `CLOUD_CODE_URL`, system proxies, or TLS certificates).
-- Patches Antigravity host binaries, Electron files, or `~/.gemini/config/config.json`.
-- Extracts, reads, prints, or transmits OpenAI OAuth tokens to any third-party endpoint.
+- Intercepts or redirects Antigravity traffic (never sets `CLOUD_CODE_URL`, proxies, or custom TLS roots).
+- Modifies Antigravity host binaries, Electron files, or `~/.gemini/config/config.json`.
+- Transmits local OAuth credentials or API keys to any third-party relay server.
 
-All inference and authentication happen strictly through **OpenAI's official `codex` CLI binary** (`codex` / `codex.exe`) invoked over standard **Model Context Protocol (MCP) Stdio**.
+All traffic goes directly from your local machine to:
+- **OpenAI** via the official `codex` CLI binary (`--sandbox read-only`),
+- **Anthropic** via the official `claude` CLI binary (`--permission-mode plan`), or
+- **Your explicitly configured OpenAI-compatible HTTPS / local loopback endpoint** via Node's native `http`/`https` modules.
 
 ---
 
-## 2. Security Controls Implemented
+## 2. Implemented Security Controls (Verified Against Red-Team Audit)
 
-| Layer | Control | Implementation |
+| Layer | Threat Addressed | Concrete Control |
 |---|---|---|
-| **Sandbox Isolation** | Strictly read-only execution | Every `codex_ask`, `codex_review`, and live probe enforces `-s read-only --ephemeral --ignore-user-config --json`. Codex cannot write files or mutate repositories. |
-| **Command Injection Prevention** | 100% `shell: false` | Every `spawn` / `spawnSync` call sets `shell: false` — never invokes `cmd.exe`, `powershell`, or `/bin/sh`. On Windows, npm `.cmd`/`.bat` shims are statically parsed and unwrapped directly to `node.exe + codex.js` (unsafe shims are rejected). |
-| **Credential Exfiltration Guard** | Bidirectional path block via `realpathSync` | `workspace_dir` and `image_paths` are canonicalized with `fs.realpathSync` and blocked if they point inside, equal, or enclose `~/.codex`, `~/.codex-accounts`, or any configured account `CODEX_HOME` (prevents reading `auth.json` or `pool.json`). |
-| **Working Directory Isolation** | Isolated fallback `cwd` | When `workspace_dir` is omitted, Codex runs inside a private `0700` temp directory (`os.tmpdir()/codex-mcp-isolated-cwd`), never the user's home directory or plugin directory. |
-| **Input & Argument Validation** | Zod schemas + strict allowlist regexes | Enforces strict allowlists on `alias` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `model` (`SAFE_MODEL_REGEX`), `base_branch` (`SAFE_BRANCH_REGEX`), `commit_sha` (`SAFE_COMMIT_SHA_REGEX`), image extensions (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`), and prompt/instruction length caps. |
-| **Resource & Process Safety** | Capped buffers & tree cleanup | Caps captured `stdout`/`stderr` at `512 KB`, enforces a shared total failover deadline (`timeout_seconds`), serializes concurrent calls per account via mutex, terminates child process trees (`taskkill /T /F` on Windows / `SIGKILL` on Unix) on timeout or shutdown, and writes `pool.json` atomically (`0600`) with `.corrupt.*.bak` auto-recovery. |
-| **Secret Hygiene** | Strictly local session storage | All OAuth tokens (`auth.json`) and account pool metadata (`pool.json`) stay in `~/.codex` and `~/.codex-accounts`, completely outside the plugin folder and blocked in `.gitignore`. |
-| **Supply Chain** | Minimal dependencies, 0 CVEs | Production runtime depends only on `@modelcontextprotocol/sdk` and `zod` (`npm audit --audit-level=high` = `0 vulnerabilities`). Automated tests use Node's built-in `node:test` runner (zero heavy test-runner dependencies). |
+| **Read-Only Sandboxing** | Unauthorized code writes & untrusted repo RCE | **Codex** enforces `-s read-only --ephemeral --ignore-user-config --json`. **Claude Code** enforces `--permission-mode plan --tools Read,Glob,Grep --setting-sources user --strict-mcp-config --no-session-persistence` + inline `--settings` with `disableAllHooks: true` and explicit `permissions.deny` rules blocking `.codex/**`, `.claude/**`, `.codex-accounts/**`, `.ssh/**`, `.aws/**`, `.env*`, `*.pem`, `*.key`. |
+| **Shell-Free Execution** | OS Command Injection & npm shim hijacking | 100% of child processes run with `shell: false` (zero `cmd.exe`, `powershell`, or `/bin/sh`). Windows npm `.cmd` shims are unwrapped directly to `node.exe + <expected package entry>` (`@openai/codex` vs `@anthropic-ai/claude-code`), with path-containment verification preventing traversal escapes. |
+| **Environment Filtering** | Cross-provider credential leakage & nested CLI crash | Child CLI environments are filtered via `buildFilteredChildEnv()` — stripping `CLAUDECODE`, unrelated provider API keys (`ANTHROPIC_API_KEY` from Codex, `OPENAI_API_KEY` from Claude), and third-party secret env vars (`STRIPE_*`, `AWS_*`, `GITHUB_*`, `DATABASE_*`, etc.). |
+| **SSRF & DNS Rebinding** | Internal network / cloud metadata SSRF & redirect key theft | `url-guard.ts` enforces HTTPS for all remote hosts, permits HTTP strictly for explicit loopback (`localhost` / `127.0.0.1` / `::1`), parses full 8-group IPv6 CIDRs (`::/96`, `::ffff:0:0/96`, `::ffff:0:0:0/96`, `64:ff9b::/96`, `2002::/16`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`), resolves DNS once and **pins the verified IP** into `http`/`https` `lookup` with TLS `servername` SNI verification, rejects all `3xx` redirects, and caps response streams at `2 MB`. |
+| **Prompt-Injection Credential Lock** | LLM hijacking `base_url` or reading arbitrary env vars | `provider_manage` is restricted to `visibility: ["app"]` (human clicks in the MCP App UI only — never callable by an LLM). Changing a profile's `base_url` origin automatically **wipes** any stored `apiKey` & `apiKeyEnvVar`. Environment key lookup is restricted to a strict allowlist of 12 LLM API key variable names (`ALLOWED_LLM_API_KEY_ENV_VARS`). |
+| **Secret & Exfiltration Guards** | Leaking `auth.json`, `.credentials.json`, `.env`, keys, spoofed images | Bidirectional `fs.realpathSync` (fail-closed) blocks `workspace_dir` from overlapping or enclosing `~/.codex`, `~/.claude`, or `~/.codex-accounts`. `context_files` enforces workspace containment, bounded reads (`64 KB`/file, `200 KB` total), binary NUL rejection, and blocks `.env*`, `.credentials.json`, `.claude.json`, `.git/**`, `.ssh/**`, `.aws/**`, `appsettings.*.json`, `*.pem/*.key/*.ppk`. Image attachments verify extension after `realpathSync` plus PNG/JPEG/WEBP/GIF magic bytes. |
+| **Secret Redaction & Hygiene** | Key exposure in logs, UI, errors, or Git | Raw API keys are never returned in MCP responses or UI snapshots (masked as `sk-•••1234`). `sanitizeErrorSnippet()` redacts exact keys plus `Bearer`/`sk-` patterns on the **full** string before 320-char truncation. `.gitignore` blocks `.codex/`, `.claude/`, `.codex-accounts/`, `auth.json`, `pool.json`, `providers.json`, `.credentials.json`, `*.bak`, `.env*`. *Note: on Windows NTFS, prefer environment variables (e.g., `DEEPSEEK_API_KEY`) over storing plaintext keys in `providers.json` since POSIX `0600` mode bits are ignored on Windows.* |
+| **Supply Chain** | Third-party CVEs | Runtime dependencies: only `@modelcontextprotocol/sdk` and `zod` (`npm audit --audit-level=high` = **`0 vulnerabilities`**). Tests use Node's built-in `node:test`. |
 
 ---
 
 ## 3. Reproducible Self-Audit Commands
 
-Anyone cloning this repository can verify every security claim locally before enabling the plugin:
+Run these commands locally before enabling the plugin:
 
 ```bash
-# 1. Verify 0 high/critical dependency vulnerabilities
 cd server
 npm ci
 npm audit --audit-level=high
-
-# 2. Run all 13 security, failover, shim-unwrapping, and live MCP Stdio tests
 npm test
 ```
 
-Static checks (confirming zero `shell: true` and zero hardcoded user paths):
+Static shell-injection check (must return **0 matches**):
 
 ```powershell
 # PowerShell
@@ -56,10 +56,8 @@ Select-String -Path "server\src\*.ts" -Pattern "shell:\s*true|execSync|child_pro
 grep -rnE "shell:\s*true|execSync|child_process\.exec\(" server/src/
 ```
 
-Expected result: **0 matches**.
-
 ---
 
 ## 4. Reporting a Vulnerability
 
-If you discover a security issue in this plugin, please open a private security advisory or report it via GitHub Issues without posting any personal `auth.json`, tokens, or private repository data.
+Please report security issues responsibly via GitHub Security Advisories or GitHub Issues without attaching any real `auth.json`, `.credentials.json`, `providers.json`, or API keys.

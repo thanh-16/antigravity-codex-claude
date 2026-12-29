@@ -16,6 +16,9 @@ const RATE_LIMIT_PATTERNS: RegExp[] = [
   /\bhit\s+your\s+usage\s+limit\b/i,
   /\breached\s+your\s+usage\s+limit\b/i,
   /\bexceeded\s+your\s+current\s+quota\b/i,
+  /\boverloaded_error\b/i,
+  /\b5-hour\s+limit\b/i,
+  /\bcredit\s+balance\s+is\s+too\s+low\b/i,
 ];
 
 const AUTH_EXPIRED_PATTERNS: RegExp[] = [
@@ -30,6 +33,11 @@ const AUTH_EXPIRED_PATTERNS: RegExp[] = [
   /\bnot\s+logged\s+in\b/i,
   /\btoken\s+has\s+expired\b/i,
   /\bauthentication\s+required\b/i,
+  /\bInvalid\s+API\s+key\b/i,
+  /\bauthentication_error\b/i,
+  /Please\s+run\s+\/login/i,
+  /\bsession\s+has\s+expired\b/i,
+  /\bOAuth\s+token\b.*\b(?:expired|invalid|revoked)\b/i,
 ];
 
 const MODEL_UNSUPPORTED_PATTERNS: RegExp[] = [
@@ -40,7 +48,10 @@ const MODEL_UNSUPPORTED_PATTERNS: RegExp[] = [
   /not\s+available\s+on\s+your\s+plan/i,
 ];
 
-function extractConciseErrorLine(cleanOutput: string): string {
+function extractConciseErrorLine(
+  cleanOutput: string,
+  provider: "codex" | "claude"
+): string {
   const lines = cleanOutput
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -51,24 +62,31 @@ function extractConciseErrorLine(cleanOutput: string): string {
     return explicitErrorLine.slice(0, 280);
   }
 
-  const rustErrorLine = lines.find((line) => /\bERROR\b/.test(line));
-  if (rustErrorLine) {
-    return rustErrorLine.slice(0, 280);
+  const markedErrorLine = lines.find((line) => /\bERROR\b/.test(line));
+  if (markedErrorLine) {
+    return markedErrorLine.slice(0, 280);
   }
 
   const tailLines = lines.slice(-3).join(" | ");
-  return tailLines.length > 0 ? tailLines.slice(0, 280) : "Tiến trình Codex kết thúc với lỗi không xác định.";
+  const cliLabel = provider === "claude" ? "Claude Code CLI" : "Codex CLI";
+  return tailLines.length > 0
+    ? tailLines.slice(0, 280)
+    : `Tiến trình ${cliLabel} kết thúc với lỗi không xác định.`;
 }
 
 export function classifyCodexFailure(
   rawOutput: string,
   exitCode: number | null,
-  didTimeout: boolean
+  didTimeout: boolean,
+  provider: "codex" | "claude" = "codex"
 ): FailureClassification {
+  const cliLabel = provider === "claude" ? "Claude Code CLI" : "Codex CLI";
+  const accountLabel = provider === "claude" ? "Claude" : "ChatGPT";
+
   if (didTimeout) {
     return {
       kind: "TIMEOUT",
-      summary: "Quá thời gian chờ phản hồi từ Codex CLI.",
+      summary: `Quá thời gian chờ phản hồi từ ${cliLabel}.`,
     };
   }
 
@@ -84,27 +102,27 @@ export function classifyCodexFailure(
   if (AUTH_EXPIRED_PATTERNS.some((pattern) => pattern.test(cleanOutput))) {
     return {
       kind: "AUTH_EXPIRED",
-      summary: "Phiên đăng nhập ChatGPT đã hết hạn hoặc bị thu hồi (401 Unauthorized).",
+      summary: `Phiên đăng nhập ${accountLabel} đã hết hạn hoặc khóa xác thực không hợp lệ (401 Unauthorized).`,
     };
   }
 
   if (RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(cleanOutput))) {
     return {
       kind: "RATE_LIMIT",
-      summary: "Tài khoản chạm giới hạn lượt sử dụng / hạn mức khung giờ (429 Rate Limit).",
+      summary: `Tài khoản ${accountLabel} chạm giới hạn lượt sử dụng / hạn mức khung giờ (429 Rate Limit).`,
     };
   }
 
   if (MODEL_UNSUPPORTED_PATTERNS.some((pattern) => pattern.test(cleanOutput))) {
     return {
       kind: "MODEL_UNSUPPORTED",
-      summary: extractConciseErrorLine(cleanOutput),
+      summary: extractConciseErrorLine(cleanOutput, provider),
     };
   }
 
   return {
     kind: "PROCESS_ERROR",
-    summary: extractConciseErrorLine(cleanOutput),
+    summary: extractConciseErrorLine(cleanOutput, provider),
   };
 }
 

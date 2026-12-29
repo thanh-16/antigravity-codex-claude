@@ -20,6 +20,9 @@
         },
         "codex_account_manage": {
           "eager": true
+        },
+        "claude_account_manage": {
+          "eager": true
         }
       }
     }

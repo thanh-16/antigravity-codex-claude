@@ -1,21 +1,21 @@
 {
   "name": "chatgpt-codex",
-  "displayName": "ChatGPT & Codex Multi-Account Bridge",
-  "description": "Tích hợp trực tiếp dàn nhiều tài khoản ChatGPT (Business, Pro, Plus) kèm bảng điều khiển MCP App tương tác chọn Model (GPT-6.3-Astra, GPT-6.2-Sol...), theo dõi Token thực tế và review code chỉ-đọc ngay trong Antigravity.",
-  "version": "1.1.0",
+  "displayName": "Codex · Claude · AI Bridge",
+  "description": "Kết nối đa nhà cung cấp (OpenAI ChatGPT Codex CLI, Anthropic Claude Code CLI, DeepSeek, OpenRouter, Groq, xAI, Ollama/LM Studio) kèm bảng điều khiển MCP App tương tác chọn Model, quản lý nhiều tài khoản và đo Token thực tế trong Antigravity.",
+  "version": "2.0.0",
   "author": {
     "name": "thanh-16",
     "url": "https://github.com/thanh-16"
   },
-  "homepage": "https://github.com/thanh-16/antigravity-chatgpt-codex",
+  "homepage": "https://github.com/thanh-16/antigravity-codex-claude",
   "repository": {
     "type": "git",
-    "url": "https://github.com/thanh-16/antigravity-chatgpt-codex.git"
+    "url": "https://github.com/thanh-16/antigravity-codex-claude.git"
   },
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Mở bảng điều khiển ChatGPT & Codex để chọn model và xem lượng token",
-    "Kiểm tra kết nối sống dàn tài khoản ChatGPT trên máy",
-    "Nhờ ChatGPT (gpt-6.3-astra) review chéo các thay đổi chưa commit trong repo"
+    "Mở bảng điều khiển Codex · Claude · AI Bridge để chọn model và xem lượng token",
+    "Nhờ Claude Code (hoặc ChatGPT Codex) review chéo các thay đổi chưa commit trong repo",
+    "Kiểm tra kết nối sống dàn tài khoản Codex, Claude và API trên máy"
   ]
 }

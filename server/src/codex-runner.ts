@@ -10,6 +10,14 @@ import {
 } from "./account-pool.js";
 import { resolveCodexBinary } from "./binary-resolver.js";
 import { classifyCodexFailure, stripAnsiCodes } from "./error-classifier.js";
+import {
+  assertValidImageMagicBytes,
+  buildFilteredChildEnv,
+  canonicalizePathForComparison,
+  getIsolatedFallbackWorkingDir,
+  isSameOrInsidePath,
+  isSensitiveFilename,
+} from "./path-guard.js";
 import type {
   AccountRecord,
   ActivityKind,
@@ -149,10 +157,9 @@ export function shutdownActiveCodexProcesses(): void {
 export const defaultProcessExecutor: ProcessExecutorFn = async (
   invocation: RawProcessInvocation
 ): Promise<RawProcessOutcome> => {
-  const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+  const childEnv: NodeJS.ProcessEnv = buildFilteredChildEnv("codex", {
     CODEX_HOME: invocation.codexHomePath,
-  };
+  });
 
   try {
     fs.writeFileSync(invocation.outputFilePath, "", {
@@ -297,54 +304,23 @@ const ALLOWED_IMAGE_EXTENSIONS = new Set([
 ]);
 const MIN_REMAINING_ATTEMPT_MS = 2000;
 
-function canonicalizePathForComparison(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  let canonical = resolved;
-
-  try {
-    if (fs.existsSync(resolved)) {
-      canonical = fs.realpathSync(resolved);
-    } else {
-      const parentDir = path.dirname(resolved);
-      if (fs.existsSync(parentDir)) {
-        canonical = path.join(fs.realpathSync(parentDir), path.basename(resolved));
-      }
-    }
-  } catch {
-    canonical = resolved;
-  }
-
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
-}
-
-function isSameOrInsidePath(childCandidate: string, parentDir: string): boolean {
-  const rel = path.relative(parentDir, childCandidate);
-  return (
-    rel === "" ||
-    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-  );
-}
-
-function getIsolatedFallbackWorkingDir(): string {
-  const fallbackDir = path.join(os.tmpdir(), "codex-mcp-isolated-cwd");
-  fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
-  return fallbackDir;
-}
-
 export class CodexRunner {
   private readonly pool: AccountPoolManager;
   private readonly executor: ProcessExecutorFn;
   private readonly customBinaryPath?: string;
+  private readonly getExtraProtectedDirs: () => string[];
   private readonly accountQueues = new Map<string, Promise<void>>();
 
   public constructor(
     pool: AccountPoolManager,
     executor: ProcessExecutorFn = defaultProcessExecutor,
-    customBinaryPath?: string
+    customBinaryPath?: string,
+    getExtraProtectedDirs: () => string[] = () => []
   ) {
     this.pool = pool;
     this.executor = executor;
     this.customBinaryPath = customBinaryPath;
+    this.getExtraProtectedDirs = getExtraProtectedDirs;
   }
 
   private getExecutableSpec(): { executablePath: string; prefixArgs: string[] } {
@@ -396,6 +372,7 @@ export class CodexRunner {
       poolPaths.defaultCodexHomePath,
       poolPaths.poolDir,
       ...state.accounts.map((acc) => acc.codexHomePath),
+      ...this.getExtraProtectedDirs(),
     ];
     return Array.from(new Set(rawDirs.map(canonicalizePathForComparison)));
   }
@@ -456,21 +433,29 @@ export class CodexRunner {
         throw new Error(`Tệp hình ảnh đính kèm không tồn tại hoặc không phải là tệp: '${rawImg}'.`);
       }
 
-      const ext = path.extname(resolved).toLowerCase();
+      const canonicalImg = canonicalizePathForComparison(resolved);
+      const ext = path.extname(canonicalImg).toLowerCase();
       if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
         throw new Error(
           `Định dạng tệp ảnh '${ext || "(không đuôi)"}' không được hỗ trợ. Chỉ chấp nhận: .png, .jpg, .jpeg, .webp, .gif.`
         );
       }
 
-      const canonicalImg = canonicalizePathForComparison(resolved);
+      if (isSensitiveFilename(canonicalImg)) {
+        throw new Error(
+          "Từ chối truy cập: image_paths không được trỏ tới tệp nhạy cảm hoặc thư mục bí mật."
+        );
+      }
+
       for (const secretDir of protectedDirs) {
         if (isSameOrInsidePath(canonicalImg, secretDir)) {
           throw new Error(
-            "Từ chối truy cập: image_paths không được nằm trong thư mục phiên xác thực (.codex / .codex-accounts)."
+            "Từ chối truy cập: image_paths không được nằm trong thư mục phiên xác thực (.codex / .claude / .codex-accounts)."
           );
         }
       }
+
+      assertValidImageMagicBytes(resolved);
 
       return resolved;
     });

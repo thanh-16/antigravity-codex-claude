@@ -11,9 +11,22 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { AccountPoolManager } from "./account-pool.js";
-import { resolveCodexBinary } from "./binary-resolver.js";
+import { resolveCodexBinary, resolveCodexBinarySafe } from "./binary-resolver.js";
+import {
+  ClaudeRunner,
+  resolveClaudeBinary,
+  resolveClaudeBinarySafe,
+  shutdownActiveClaudeProcesses,
+} from "./claude-runner.js";
 import { CodexRunner, shutdownActiveCodexProcesses } from "./codex-runner.js";
-import type { CodexRunSuccess } from "./types.js";
+import { OpenAiCompatRunner } from "./openai-compat-runner.js";
+import { ProviderStoreManager } from "./provider-store.js";
+import type {
+  CodexRunSuccess,
+  PanelSnapshotPayload,
+  ProviderKind,
+  UsageActivityEntry,
+} from "./types.js";
 
 const PANEL_RESOURCE_URI = "ui://chatgpt-codex/studio.html";
 const PANEL_MIME_TYPE = "text/html;profile=mcp-app";
@@ -21,11 +34,34 @@ const currentFileDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultPanelHtmlPath = path.join(currentFileDir, "studio.html");
 
 const poolManager = new AccountPoolManager();
-const codexRunner = new CodexRunner(poolManager);
+const providerStore = new ProviderStoreManager();
+
+function getCodexProtectedDirs(): string[] {
+  const paths = poolManager.getPoolPaths();
+  const state = poolManager.loadState();
+  return [
+    paths.defaultCodexHomePath,
+    paths.poolDir,
+    ...state.accounts.map((acc) => acc.codexHomePath),
+  ];
+}
+
+const codexRunner = new CodexRunner(
+  poolManager,
+  undefined,
+  undefined,
+  () => providerStore.getProtectedDirs()
+);
+const claudeRunner = new ClaudeRunner(providerStore, () => getCodexProtectedDirs());
+const openAiCompatRunner = new OpenAiCompatRunner(providerStore, () =>
+  getCodexProtectedDirs()
+);
 
 function cleanupAllSubprocesses(): void {
   poolManager.shutdownAllPendingLogins();
+  providerStore.shutdownAllPendingLogins();
   shutdownActiveCodexProcesses();
+  shutdownActiveClaudeProcesses();
 }
 
 process.once("SIGINT", () => {
@@ -40,6 +76,7 @@ process.stdin.once("close", () => {
   cleanupAllSubprocesses();
 });
 
+const ProviderKindEnum = z.enum(["codex", "claude", "openai-compat"]);
 const ReasoningEffortEnum = z.enum([
   "low",
   "medium",
@@ -49,157 +86,115 @@ const ReasoningEffortEnum = z.enum([
   "ultra",
 ]);
 const RoutingStrategyEnum = z.enum(["auto-failover", "round-robin", "pinned"]);
+const OpenAiCompatPresetEnum = z.enum([
+  "deepseek",
+  "openrouter",
+  "groq",
+  "xai",
+  "ollama",
+  "lmstudio",
+  "custom",
+]);
 
-const CodexPanelSchema = z.object({
-  verify_live: z
-    .boolean()
-    .optional()
-    .default(false)
-    .describe("Đặt true nếu muốn kiểm tra kết nối sống tới OpenAI ngay khi mở bảng điều khiển."),
+const PanelStatusSchema = z.object({
+  verify_live: z.boolean().optional().default(false),
 });
 
 const CodexAskSchema = z.object({
-  prompt: z
-    .string()
-    .min(1)
-    .max(200000)
-    .describe("Câu hỏi, yêu cầu phân tích kiến trúc, debug hoặc đoạn code cần hội chẩn với ChatGPT."),
-  workspace_dir: z
-    .string()
-    .max(1024)
-    .optional()
-    .describe("Đường dẫn tuyệt đối thư mục dự án để GPT tự đọc tệp ngữ cảnh (chế độ chỉ-đọc an toàn)."),
-  model: z
-    .string()
-    .max(128)
-    .optional()
-    .describe("Mã model muốn gọi (ví dụ: gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6-luna). Bỏ trống để dùng model mặc định."),
-  reasoning_effort: ReasoningEffortEnum.optional().describe(
-    "Độ sâu suy luận: low, medium, high (mặc định), xhigh, max, ultra."
-  ),
-  account: z
-    .string()
-    .max(32)
-    .optional()
-    .describe("Tên định danh tài khoản muốn chỉ định đích danh (ví dụ: default, business-2). Bỏ trống để tự điều phối / tự nhảy tài khoản."),
-  image_paths: z
-    .array(z.string().max(1024))
-    .max(6)
-    .optional()
-    .describe("Danh sách đường dẫn ảnh cục bộ đính kèm (nếu cần GPT đọc giao diện / sơ đồ)."),
-  timeout_seconds: z
-    .number()
-    .int()
-    .min(15)
-    .max(600)
-    .optional()
-    .describe("Thời gian chờ tối đa tính bằng giây (mặc định 240s)."),
+  prompt: z.string().min(1).max(200000),
+  provider: ProviderKindEnum.optional(),
+  workspace_dir: z.string().max(1024).optional(),
+  model: z.string().max(128).optional(),
+  reasoning_effort: ReasoningEffortEnum.optional(),
+  account: z.string().max(32).optional(),
+  profile_id: z.string().max(32).optional(),
+  image_paths: z.array(z.string().max(1024)).max(6).optional(),
+  context_files: z.array(z.string().max(1024)).max(10).optional(),
+  timeout_seconds: z.number().int().min(15).max(600).optional(),
 });
 
 const CodexReviewSchema = z.object({
-  workspace_dir: z
-    .string()
-    .min(1)
-    .max(1024)
-    .describe("Đường dẫn tuyệt đối tới thư mục Git repository cần review."),
-  scope: z
-    .enum(["uncommitted", "base_branch", "commit"])
-    .optional()
-    .default("uncommitted")
-    .describe("Phạm vi review: uncommitted (mặc định), base_branch (so với nhánh gốc), hoặc commit."),
-  base_branch: z
-    .string()
-    .max(128)
-    .optional()
-    .default("develop")
-    .describe("Tên nhánh gốc khi scope='base_branch' (mặc định: develop)."),
-  commit_sha: z
-    .string()
-    .max(64)
-    .optional()
-    .describe("Mã SHA của commit khi scope='commit'."),
-  instructions: z
-    .string()
-    .max(50000)
-    .optional()
-    .describe("Tiêu chí review trọng tâm tùy chọn (ví dụ: kiểm tra 3NF, RBAC, race condition)."),
-  model: z
-    .string()
-    .max(128)
-    .optional()
-    .describe("Mã model dùng để review (bỏ trống sẽ lấy model mặc định của dàn tài khoản)."),
-  reasoning_effort: ReasoningEffortEnum.optional().describe(
-    "Độ sâu suy luận khi review (mặc định: high)."
-  ),
-  account: z
-    .string()
-    .max(32)
-    .optional()
-    .describe("Chỉ định đích danh tài khoản thực thi (tùy chọn)."),
-  timeout_seconds: z
-    .number()
-    .int()
-    .min(30)
-    .max(600)
-    .optional()
-    .describe("Thời gian chờ tối đa tính bằng giây (mặc định 300s)."),
-});
-
-const CodexAccountsStatusSchema = z.object({
-  verify_live: z
-    .boolean()
-    .optional()
-    .default(false)
-    .describe("Đặt true để gửi 1 yêu cầu kiểm tra kết nối thật lên máy chủ OpenAI cho từng tài khoản nhằm phát hiện token hết hạn hoặc chạm hạn mức."),
+  workspace_dir: z.string().min(1).max(1024),
+  provider: z.enum(["codex", "claude"]).optional(),
+  scope: z.enum(["uncommitted", "base_branch", "commit"]).optional().default("uncommitted"),
+  base_branch: z.string().max(128).optional().default("develop"),
+  commit_sha: z.string().max(64).optional(),
+  instructions: z.string().max(50000).optional(),
+  model: z.string().max(128).optional(),
+  reasoning_effort: ReasoningEffortEnum.optional(),
+  account: z.string().max(32).optional(),
+  timeout_seconds: z.number().int().min(30).max(600).optional(),
 });
 
 const CodexAccountManageSchema = z.object({
-  action: z
-    .enum([
-      "login_device",
-      "login_browser",
-      "set_active",
-      "set_strategy",
-      "set_default_model",
-      "toggle_account",
-      "clear_cooldown",
-      "remove_account",
-      "reset_stats",
-    ])
-    .describe(
-      "Thao tác quản lý: login_browser (mở trình duyệt, khuyên dùng cho ChatGPT Business), login_device (mã thiết bị 1 lần cho Plus/Tab Ẩn danh), set_active, set_strategy, set_default_model, toggle_account, clear_cooldown, remove_account, reset_stats."
-    ),
-  alias: z
-    .string()
-    .max(32)
-    .optional()
-    .describe("Tên định danh tài khoản (ví dụ: 'default', 'business-2', 'plus-ca-nhan')."),
-  label: z
-    .string()
-    .max(120)
-    .optional()
-    .describe("Tên gợi nhớ hiển thị cho tài khoản (ví dụ: 'ChatGPT Business Công Ty')."),
-  strategy: RoutingStrategyEnum.optional().describe(
-    "Chiến lược điều phối dàn tài khoản khi action='set_strategy': auto-failover (mặc định), round-robin (xoay vòng chia tải), hoặc pinned."
-  ),
-  model: z
-    .string()
-    .max(128)
-    .optional()
-    .describe("Tên model mặc định khi action='set_default_model' (ví dụ: gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol)."),
-  reasoning_effort: ReasoningEffortEnum.optional().describe(
-    "Mức suy luận mặc định đi kèm khi action='set_default_model'."
-  ),
-  enabled: z
-    .boolean()
-    .optional()
-    .describe("Trạng thái bật (true) hoặc tạm tắt (false) khi action='toggle_account'."),
+  action: z.enum([
+    "login_device",
+    "login_browser",
+    "set_active",
+    "set_strategy",
+    "set_default_model",
+    "toggle_account",
+    "clear_cooldown",
+    "remove_account",
+    "reset_stats",
+  ]),
+  alias: z.string().max(32).optional(),
+  label: z.string().max(120).optional(),
+  strategy: RoutingStrategyEnum.optional(),
+  model: z.string().max(128).optional(),
+  reasoning_effort: ReasoningEffortEnum.optional(),
+  enabled: z.boolean().optional(),
+});
+
+const ClaudeAccountManageSchema = z.object({
+  action: z.enum([
+    "login_browser",
+    "set_active",
+    "set_strategy",
+    "set_default_model",
+    "toggle_account",
+    "clear_cooldown",
+    "remove_account",
+    "reset_stats",
+  ]),
+  alias: z.string().max(32).optional(),
+  label: z.string().max(120).optional(),
+  strategy: RoutingStrategyEnum.optional(),
+  model: z.string().max(128).optional(),
+  enabled: z.boolean().optional(),
+});
+
+const ProviderManageSchema = z.object({
+  action: z.enum([
+    "set_active_provider",
+    "upsert_profile",
+    "set_active_profile",
+    "remove_profile",
+    "probe_profile",
+    "reset_stats",
+  ]),
+  provider: ProviderKindEnum.optional(),
+  profile_id: z.string().max(32).optional(),
+  name: z.string().max(80).optional(),
+  preset: OpenAiCompatPresetEnum.optional(),
+  base_url: z.string().max(512).optional(),
+  default_model: z.string().max(128).optional(),
+  api_key: z.string().max(512).optional(),
+  api_key_env_var: z.string().max(64).optional(),
+  set_active: z.boolean().optional(),
 });
 
 function formatExecutionFooter(result: CodexRunSuccess): string {
+  const providerLabel =
+    result.provider === "claude"
+      ? "Claude Code Bridge"
+      : result.provider === "openai-compat"
+        ? "OpenAI-Compatible Bridge"
+        : "ChatGPT Codex Bridge";
+
   const hopNote =
     result.failoverHops.length > 0
-      ? ` | Đã tự động chuyển tài khoản (${result.failoverHops
+      ? ` | Đã tự chuyển tài khoản (${result.failoverHops
           .map((hop) => `${hop.fromAlias}: ${hop.reasonKind}`)
           .join(" -> ")} -> ${result.executedAccount})`
       : "";
@@ -213,8 +208,12 @@ function formatExecutionFooter(result: CodexRunSuccess): string {
     usage.inputTokens > 0 || usage.outputTokens > 0
       ? ` | Token: ${usage.inputTokens.toLocaleString("en-US")} in (${cachePct}% cache) · ${usage.outputTokens.toLocaleString("en-US")} out`
       : "";
+  const costPart =
+    typeof result.costUsd === "number" && result.costUsd > 0
+      ? ` | Chi phí: $${result.costUsd.toFixed(4)}`
+      : "";
 
-  return `${result.outputText}\n\n---\n*Thực thi qua ChatGPT Codex Bridge — Tài khoản: \`${result.executedAccount}\` | Model: \`${result.executedModel}\` (\`${result.reasoningEffort}\`)${tokenPart} | Thời gian: ${seconds}s${hopNote}*`;
+  return `${result.outputText}\n\n---\n*Thực thi qua ${providerLabel} — Tài khoản/Profile: \`${result.executedAccount}\` | Model: \`${result.executedModel}\`${tokenPart}${costPart} | Thời gian: ${seconds}s${hopNote}*`;
 }
 
 function loadPanelHtml(): string {
@@ -231,50 +230,139 @@ function loadPanelHtml(): string {
   return fs.readFileSync(targetPath, "utf8");
 }
 
-async function buildStatusPayload(verifyLive: boolean) {
-  const binaryInfo = resolveCodexBinary();
-  const snapshot = poolManager.buildPanelSnapshot(binaryInfo);
+function mergeRecentActivities(
+  codexItems: UsageActivityEntry[],
+  sharedItems: UsageActivityEntry[]
+): UsageActivityEntry[] {
+  return [...codexItems, ...sharedItems]
+    .sort((a, b) => Date.parse(b.timestampUtc) - Date.parse(a.timestampUtc))
+    .slice(0, 40);
+}
+
+async function buildUnifiedStatusPayload(
+  verifyLive: boolean
+): Promise<PanelSnapshotPayload> {
+  const codexBin = resolveCodexBinarySafe();
+  const claudeBin = resolveClaudeBinarySafe();
+  const multiState = providerStore.loadState();
+
+  const codexSnapshot = poolManager.buildPanelSnapshot(
+    codexBin.binary,
+    new Date(),
+    codexBin.error
+  );
+  const claudeSnapshot = providerStore.buildClaudeSectionSnapshot(
+    claudeBin.binary,
+    claudeBin.error
+  );
+  const compatSnapshot = providerStore.buildOpenAiCompatSectionSnapshot();
 
   if (verifyLive) {
-    const state = poolManager.loadState();
-    for (const entry of snapshot.accounts) {
-      if (!entry.isEnabled) {
-        entry.liveProbeStatus = "NOT_PROBED";
-        entry.liveProbeDetail = "Tài khoản đang tạm tắt.";
-        continue;
+    const probeTasks: Array<Promise<void>> = [];
+
+    if (codexBin.binary) {
+      const state = poolManager.loadState();
+      for (const entry of codexSnapshot.accounts) {
+        if (!entry.isEnabled) {
+          entry.liveProbeStatus = "NOT_PROBED";
+          entry.liveProbeDetail = "Tài khoản đang tạm tắt.";
+          continue;
+        }
+        const rec = state.accounts.find((a) => a.alias === entry.alias);
+        if (!rec) continue;
+        probeTasks.push(
+          codexRunner.probeAccountLive(rec, state.defaultModel).then((live) => {
+            entry.liveProbeStatus = live.status;
+            entry.liveProbeDetail = live.detail;
+          })
+        );
       }
-      const matchingRecord = state.accounts.find(
-        (acc) => acc.alias === entry.alias
-      );
-      if (!matchingRecord) {
-        continue;
-      }
-      const live = await codexRunner.probeAccountLive(
-        matchingRecord,
-        state.defaultModel
-      );
-      entry.liveProbeStatus = live.status;
-      entry.liveProbeDetail = live.detail;
     }
 
-    const refreshed = poolManager.buildPanelSnapshot(binaryInfo);
-    for (const nextAcc of refreshed.accounts) {
-      const probed = snapshot.accounts.find((item) => item.alias === nextAcc.alias);
-      if (probed) {
-        nextAcc.liveProbeStatus = probed.liveProbeStatus;
-        nextAcc.liveProbeDetail = probed.liveProbeDetail;
+    if (claudeBin.binary) {
+      const st = providerStore.loadState();
+      for (const entry of claudeSnapshot.accounts) {
+        if (!entry.isEnabled) {
+          entry.liveProbeStatus = "NOT_PROBED";
+          entry.liveProbeDetail = "Tài khoản đang tạm tắt.";
+          continue;
+        }
+        const rec = st.claude.accounts.find((a) => a.alias === entry.alias);
+        if (!rec) continue;
+        probeTasks.push(
+          claudeRunner.probeAccountLive(rec, st.claude.defaultModel).then((live) => {
+            entry.liveProbeStatus = live.status;
+            entry.liveProbeDetail = live.detail;
+          })
+        );
       }
     }
-    return refreshed;
+
+    for (const profile of compatSnapshot.profiles) {
+      if (!profile.isEnabled) continue;
+      probeTasks.push(
+        openAiCompatRunner.probeProfileLive(profile.id).then((live) => {
+          profile.liveProbeStatus = live.status;
+          profile.liveProbeDetail = live.detail;
+          profile.discoveredModels = live.discoveredModels;
+        })
+      );
+    }
+
+    await Promise.allSettled(probeTasks);
   }
 
-  return snapshot;
+  const refreshedCodex = poolManager.buildPanelSnapshot(
+    codexBin.binary,
+    new Date(),
+    codexBin.error
+  );
+  for (const nextAcc of refreshedCodex.accounts) {
+    const probed = codexSnapshot.accounts.find((item) => item.alias === nextAcc.alias);
+    if (probed?.liveProbeStatus) {
+      nextAcc.liveProbeStatus = probed.liveProbeStatus;
+      nextAcc.liveProbeDetail = probed.liveProbeDetail;
+    }
+  }
+
+  const refreshedClaude = providerStore.buildClaudeSectionSnapshot(
+    claudeBin.binary,
+    claudeBin.error
+  );
+  for (const nextAcc of refreshedClaude.accounts) {
+    const probed = claudeSnapshot.accounts.find((item) => item.alias === nextAcc.alias);
+    if (probed?.liveProbeStatus) {
+      nextAcc.liveProbeStatus = probed.liveProbeStatus;
+      nextAcc.liveProbeDetail = probed.liveProbeDetail;
+    }
+  }
+
+  const refreshedCompat = providerStore.buildOpenAiCompatSectionSnapshot();
+  for (const nextProf of refreshedCompat.profiles) {
+    const probed = compatSnapshot.profiles.find((item) => item.id === nextProf.id);
+    if (probed?.liveProbeStatus) {
+      nextProf.liveProbeStatus = probed.liveProbeStatus;
+      nextProf.liveProbeDetail = probed.liveProbeDetail;
+      nextProf.discoveredModels = probed.discoveredModels;
+    }
+  }
+
+  return {
+    ...refreshedCodex,
+    activeProvider: multiState.activeProvider,
+    claude: refreshedClaude,
+    openaiCompat: refreshedCompat,
+    recentActivity: mergeRecentActivities(
+      refreshedCodex.recentActivity,
+      providerStore.getSharedActivity()
+    ),
+  };
 }
 
 const mcpServer = new Server(
   {
     name: "chatgpt-codex",
-    version: "1.1.0",
+    version: "2.0.0",
   },
   {
     capabilities: {
@@ -289,9 +377,9 @@ mcpServer.setRequestHandler(ListResourcesRequestSchema, async () => {
     resources: [
       {
         uri: PANEL_RESOURCE_URI,
-        name: "ChatGPT & Codex Control Panel",
+        name: "Codex, Claude & OpenAI-Compatible AI Studio",
         description:
-          "Bảng điều khiển tương tác chọn Model, độ sâu suy luận, xoay vòng nhiều tài khoản ChatGPT và theo dõi lượng Token thực tế.",
+          "Bảng điều khiển tương tác đa nhà cung cấp (ChatGPT Codex, Claude Code, DeepSeek, OpenRouter, Groq, Ollama) kèm chọn model và đo Token thực tế.",
         mimeType: PANEL_MIME_TYPE,
       },
     ],
@@ -327,16 +415,16 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     tools: [
       {
         name: "codex_panel",
-        title: "ChatGPT & Codex",
+        title: "Codex · Claude · AI Bridge",
         description:
-          "Mở bảng điều khiển tương tác ChatGPT & Codex ngay trong Antigravity (hỗ trợ hiện trong đoạn chat, ghim ở Side Pane bên phải, hoặc mở từ Sidebar trái) để bấm chọn Model (gpt-6.3-astra, gpt-6.2-sol...), độ sâu suy luận, quản lý nhiều tài khoản ChatGPT và theo dõi thống kê Token thực tế.",
+          "Mở bảng điều khiển tương tác đa model (OpenAI ChatGPT Codex, Anthropic Claude Code, DeepSeek, OpenRouter, Groq, xAI, Ollama/LM Studio) ngay trong đoạn chat, Side Pane hoặc Sidebar để chọn Model, quản lý nhiều tài khoản và theo dõi lượng Token thực tế.",
         inputSchema: {
           type: "object",
           properties: {
             verify_live: {
               type: "boolean",
               default: false,
-              description: "Đặt true để kiểm tra kết nối sống tới OpenAI ngay khi mở bảng.",
+              description: "Đặt true để kiểm tra kết nối sống cho các nhà cung cấp đang bật.",
             },
           },
         },
@@ -347,8 +435,8 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
           },
           "com.google.antigravity/ui": {
             entrypoints: [
-              { type: "aux_pane", title: "ChatGPT & Codex" },
-              { type: "global", title: "ChatGPT & Codex" },
+              { type: "aux_pane", title: "Codex & Claude" },
+              { type: "global", title: "Codex & Claude" },
             ],
           },
         },
@@ -356,35 +444,49 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "codex_ask",
         description:
-          "Gửi câu hỏi, yêu cầu phân tích mã nguồn, hội chẩn kiến trúc hoặc tìm lỗi tới ChatGPT (OpenAI Codex CLI chính chủ, chế độ chỉ-đọc an toàn) với cơ chế đo Token thực tế và tự động xoay vòng / chuyển đổi dự phòng qua nhiều tài khoản ChatGPT.",
+          "Gửi câu hỏi, phân tích mã nguồn hoặc hội chẩn kiến trúc tới nhà cung cấp AI đang chọn (OpenAI ChatGPT Codex, Anthropic Claude Code, hoặc OpenAI-Compatible API như DeepSeek / OpenRouter / Groq / Ollama) ở chế độ chỉ-đọc an toàn kèm đo Token thực tế.",
         inputSchema: {
           type: "object",
           properties: {
             prompt: {
               type: "string",
-              description: "Câu hỏi hoặc yêu cầu phân tích gửi tới ChatGPT.",
+              description: "Câu hỏi hoặc yêu cầu phân tích cần gửi tới model.",
+            },
+            provider: {
+              type: "string",
+              enum: ["codex", "claude", "openai-compat"],
+              description: "Nhà cung cấp muốn gọi (bỏ trống để lấy theo provider đang chọn trên bảng điều khiển).",
             },
             workspace_dir: {
               type: "string",
-              description: "Đường dẫn tuyệt đối thư mục dự án để GPT đọc tệp trực tiếp.",
+              description: "Đường dẫn tuyệt đối thư mục dự án (chế độ chỉ-đọc an toàn).",
             },
             model: {
               type: "string",
-              description: "Mã model tùy chọn (mặc định theo bảng điều khiển, ví dụ gpt-6.3-astra).",
+              description: "Mã model tùy chọn (vd: gpt-6.3-astra, claude-sonnet-4-5, deepseek-reasoner, qwen2.5-coder:14b).",
             },
             reasoning_effort: {
               type: "string",
               enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
-              description: "Độ sâu suy luận (mặc định theo bảng điều khiển).",
+              description: "Độ sâu suy luận cho OpenAI Codex.",
             },
             account: {
               type: "string",
-              description: "Chỉ định tài khoản cụ thể (ví dụ: default, business-2). Bỏ trống để tự điều phối.",
+              description: "Tên định danh tài khoản (Codex hoặc Claude). Bỏ trống để tự điều phối.",
+            },
+            profile_id: {
+              type: "string",
+              description: "Mã profile API khi provider='openai-compat' (vd: deepseek, openrouter, ollama).",
             },
             image_paths: {
               type: "array",
               items: { type: "string" },
-              description: "Danh sách đường dẫn ảnh đính kèm tùy chọn.",
+              description: "Danh sách ảnh đính kèm (cho Codex).",
+            },
+            context_files: {
+              type: "array",
+              items: { type: "string" },
+              description: "Danh sách đường dẫn tệp văn bản chỉ-đọc trong workspace_dir để đính kèm khi gọi provider='openai-compat' (tối đa 10 tệp, tự chặn .env/khóa bí mật).",
             },
             timeout_seconds: {
               type: "integer",
@@ -399,7 +501,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "codex_review",
         description:
-          "Chạy thẩm định mã nguồn (Code Review) chuyên sâu trên Git repository bằng ChatGPT / Codex (kiểm tra thay đổi chưa commit, so với nhánh develop/main, hoặc theo mã commit), có đo Token thực tế và tự nhảy tài khoản khi hết hạn mức.",
+          "Chạy thẩm định mã nguồn (Code Review, chỉ-đọc) trên Git repository bằng OpenAI Codex hoặc Anthropic Claude Code (uncommitted, so với nhánh develop/main, hoặc theo mã commit) có đo Token thực tế và tự nhảy tài khoản.",
         inputSchema: {
           type: "object",
           properties: {
@@ -407,44 +509,26 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "Đường dẫn tuyệt đối thư mục Git repository cần review.",
             },
+            provider: {
+              type: "string",
+              enum: ["codex", "claude"],
+              description: "Chọn hãng review: 'codex' hoặc 'claude' (mặc định theo bảng điều khiển).",
+            },
             scope: {
               type: "string",
               enum: ["uncommitted", "base_branch", "commit"],
               default: "uncommitted",
-              description: "Phạm vi review Git.",
             },
-            base_branch: {
-              type: "string",
-              default: "develop",
-              description: "Tên nhánh gốc khi scope='base_branch'.",
-            },
-            commit_sha: {
-              type: "string",
-              description: "Mã commit khi scope='commit'.",
-            },
-            instructions: {
-              type: "string",
-              description: "Hướng dẫn review trọng tâm tùy chọn.",
-            },
-            model: {
-              type: "string",
-              description: "Mã model tùy chọn.",
-            },
+            base_branch: { type: "string", default: "develop" },
+            commit_sha: { type: "string" },
+            instructions: { type: "string" },
+            model: { type: "string" },
             reasoning_effort: {
               type: "string",
               enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
-              description: "Độ sâu suy luận (mặc định theo bảng điều khiển).",
             },
-            account: {
-              type: "string",
-              description: "Tài khoản chỉ định tùy chọn.",
-            },
-            timeout_seconds: {
-              type: "integer",
-              minimum: 30,
-              maximum: 600,
-              default: 300,
-            },
+            account: { type: "string" },
+            timeout_seconds: { type: "integer", minimum: 30, maximum: 600, default: 300 },
           },
           required: ["workspace_dir"],
         },
@@ -452,15 +536,11 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "codex_accounts_status",
         description:
-          "Kiểm tra trạng thái toàn bộ dàn tài khoản ChatGPT, danh sách model, thống kê Token thực tế (Input / Cache / Output) và hiển thị trực tiếp bảng điều khiển tương tác ngay trong đoạn chat.",
+          "Kiểm tra trạng thái toàn bộ dàn tài khoản ChatGPT Codex, Claude Code, các cấu hình API (DeepSeek/OpenRouter/Ollama) và thống kê Token thực tế.",
         inputSchema: {
           type: "object",
           properties: {
-            verify_live: {
-              type: "boolean",
-              default: false,
-              description: "Đặt true để kiểm tra kết nối thực tế phát hiện token hết hạn (401) hoặc hết quota (429).",
-            },
+            verify_live: { type: "boolean", default: false },
           },
         },
         _meta: {
@@ -473,7 +553,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "codex_account_manage",
         description:
-          "Thêm hoặc đăng nhập lại tài khoản ChatGPT (mở trình duyệt cho Business hoặc mã thiết bị 1 lần cho Plus/Tab Ẩn danh), đổi model mặc định/model riêng theo acc, đổi độ sâu suy luận, đổi chế độ xoay vòng hoặc đặt lại bộ đếm token.",
+          "Quản lý dàn tài khoản OpenAI ChatGPT Codex (login trình duyệt cho Business, mã thiết bị cho Plus, đổi model/effort/xoay vòng, đặt lại thống kê).",
         inputSchema: {
           type: "object",
           properties: {
@@ -490,40 +570,95 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
                 "remove_account",
                 "reset_stats",
               ],
-              description: "Thao tác quản lý dàn tài khoản ChatGPT.",
             },
-            alias: {
-              type: "string",
-              description: "Tên tài khoản (ví dụ: default, business-2, plus-ca-nhan).",
-            },
-            label: {
-              type: "string",
-              description: "Nhãn mô tả cho tài khoản khi thêm mới.",
-            },
-            strategy: {
-              type: "string",
-              enum: ["auto-failover", "round-robin", "pinned"],
-              description: "Chiến lược điều phối khi action='set_strategy'.",
-            },
-            model: {
-              type: "string",
-              description: "Mã model mặc định (hoặc model riêng khi có alias).",
-            },
+            alias: { type: "string" },
+            label: { type: "string" },
+            strategy: { type: "string", enum: ["auto-failover", "round-robin", "pinned"] },
+            model: { type: "string" },
             reasoning_effort: {
               type: "string",
               enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
-              description: "Mức suy luận mặc định tùy chọn.",
             },
-            enabled: {
-              type: "boolean",
-              description: "Bật (true) hoặc tạm tắt (false) khi action='toggle_account'.",
-            },
+            enabled: { type: "boolean" },
           },
           required: ["action"],
         },
         _meta: {
           ui: {
             visibility: ["model", "app"],
+          },
+        },
+      },
+      {
+        name: "claude_account_manage",
+        description:
+          "Quản lý dàn tài khoản Anthropic Claude Code CLI (đăng nhập trình duyệt OAuth cô lập theo CLAUDE_CONFIG_DIR, chọn model Claude Sonnet/Opus/Haiku, đổi chiến lược xoay vòng, xóa cooldown, đặt lại thống kê).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: [
+                "login_browser",
+                "set_active",
+                "set_strategy",
+                "set_default_model",
+                "toggle_account",
+                "clear_cooldown",
+                "remove_account",
+                "reset_stats",
+              ],
+            },
+            alias: { type: "string" },
+            label: { type: "string" },
+            strategy: { type: "string", enum: ["auto-failover", "round-robin", "pinned"] },
+            model: { type: "string" },
+            enabled: { type: "boolean" },
+          },
+          required: ["action"],
+        },
+        _meta: {
+          ui: {
+            visibility: ["model", "app"],
+          },
+        },
+      },
+      {
+        name: "provider_manage",
+        description:
+          "Chuyển đổi nhà cung cấp AI đang dùng (codex / claude / openai-compat) và quản lý cấu hình API chuẩn OpenAI (DeepSeek, OpenRouter, Groq, xAI Grok, Ollama / LM Studio chạy cục bộ).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: [
+                "set_active_provider",
+                "upsert_profile",
+                "set_active_profile",
+                "remove_profile",
+                "probe_profile",
+                "reset_stats",
+              ],
+            },
+            provider: { type: "string", enum: ["codex", "claude", "openai-compat"] },
+            profile_id: { type: "string" },
+            name: { type: "string" },
+            preset: {
+              type: "string",
+              enum: ["deepseek", "openrouter", "groq", "xai", "ollama", "lmstudio", "custom"],
+            },
+            base_url: { type: "string" },
+            default_model: { type: "string" },
+            api_key: { type: "string" },
+            api_key_env_var: { type: "string" },
+            set_active: { type: "boolean" },
+          },
+          required: ["action"],
+        },
+        _meta: {
+          ui: {
+            visibility: ["app"],
           },
         },
       },
@@ -536,11 +671,8 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     if (name === "codex_panel" || name === "codex_accounts_status") {
-      const parsed =
-        name === "codex_panel"
-          ? CodexPanelSchema.parse(rawArgs ?? {})
-          : CodexAccountsStatusSchema.parse(rawArgs ?? {});
-      const payload = await buildStatusPayload(parsed.verify_live);
+      const parsed = PanelStatusSchema.parse(rawArgs ?? {});
+      const payload = await buildUnifiedStatusPayload(parsed.verify_live);
       return {
         content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
         structuredContent: payload,
@@ -549,6 +681,32 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     if (name === "codex_ask") {
       const parsed = CodexAskSchema.parse(rawArgs ?? {});
+      const activeProvider: ProviderKind =
+        parsed.provider ?? providerStore.loadState().activeProvider;
+
+      if (activeProvider === "claude") {
+        const result = await claudeRunner.runAsk({
+          prompt: parsed.prompt,
+          workspaceDir: parsed.workspace_dir,
+          model: parsed.model,
+          account: parsed.account,
+          timeoutSeconds: parsed.timeout_seconds,
+        });
+        return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
+      }
+
+      if (activeProvider === "openai-compat") {
+        const result = await openAiCompatRunner.runAsk({
+          prompt: parsed.prompt,
+          profileId: parsed.profile_id ?? parsed.account,
+          model: parsed.model,
+          workspaceDir: parsed.workspace_dir,
+          contextFiles: parsed.context_files,
+          timeoutSeconds: parsed.timeout_seconds,
+        });
+        return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
+      }
+
       const result = await codexRunner.runAsk({
         prompt: parsed.prompt,
         workspaceDir: parsed.workspace_dir,
@@ -558,13 +716,29 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         imagePaths: parsed.image_paths,
         timeoutSeconds: parsed.timeout_seconds,
       });
-      return {
-        content: [{ type: "text", text: formatExecutionFooter(result) }],
-      };
+      return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
     }
 
     if (name === "codex_review") {
       const parsed = CodexReviewSchema.parse(rawArgs ?? {});
+      const active = providerStore.loadState().activeProvider;
+      const effectiveProvider =
+        parsed.provider ?? (active === "claude" ? "claude" : "codex");
+
+      if (effectiveProvider === "claude") {
+        const result = await claudeRunner.runReview({
+          workspaceDir: parsed.workspace_dir,
+          scope: parsed.scope,
+          baseBranch: parsed.base_branch,
+          commitSha: parsed.commit_sha,
+          instructions: parsed.instructions,
+          model: parsed.model,
+          account: parsed.account,
+          timeoutSeconds: parsed.timeout_seconds,
+        });
+        return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
+      }
+
       const result = await codexRunner.runReview({
         workspaceDir: parsed.workspace_dir,
         scope: parsed.scope,
@@ -576,18 +750,16 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         account: parsed.account,
         timeoutSeconds: parsed.timeout_seconds,
       });
-      return {
-        content: [{ type: "text", text: formatExecutionFooter(result) }],
-      };
+      return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
     }
 
     if (name === "codex_account_manage") {
       const parsed = CodexAccountManageSchema.parse(rawArgs ?? {});
-      const binaryInfo = resolveCodexBinary();
 
       switch (parsed.action) {
         case "login_device":
         case "login_browser": {
+          const binaryInfo = resolveCodexBinary();
           const targetAlias = parsed.alias?.trim() || "default";
           const mode = parsed.action === "login_device" ? "device" : "browser";
           const launch = await poolManager.launchLoginFlow(
@@ -600,65 +772,40 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             parsed.label,
             parsed.model
           );
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [{ type: "text", text: JSON.stringify(launch, null, 2) }],
-            structuredContent: {
-              ...launch,
-              snapshot: freshSnapshot,
-            },
+            structuredContent: { ...launch, provider: "codex", snapshot: fresh },
           };
         }
-
         case "set_active": {
-          if (!parsed.alias) {
-            throw new Error("Cần truyền 'alias' của tài khoản muốn đặt làm mặc định ưu tiên.");
-          }
+          if (!parsed.alias) throw new Error("Cần truyền 'alias'.");
           const updated = poolManager.setActiveAccount(parsed.alias);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
-            content: [
-              {
-                type: "text",
-                text: `Đã đặt '${updated.activeAccount}' làm tài khoản ChatGPT ưu tiên số 1 (chiến lược hiện tại: ${updated.strategy}).`,
-              },
-            ],
-            structuredContent: freshSnapshot,
+            content: [{ type: "text", text: `Đã đặt '${updated.activeAccount}' làm tài khoản Codex ưu tiên.` }],
+            structuredContent: fresh,
           };
         }
-
         case "set_strategy": {
-          if (!parsed.strategy) {
-            throw new Error(
-              "Cần truyền 'strategy' ('auto-failover', 'round-robin', hoặc 'pinned')."
-            );
-          }
+          if (!parsed.strategy) throw new Error("Cần truyền 'strategy'.");
           const updated = poolManager.setStrategy(parsed.strategy);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
-            content: [
-              {
-                type: "text",
-                text: `Đã chuyển chiến lược điều phối dàn tài khoản ChatGPT sang '${updated.strategy}'.`,
-              },
-            ],
-            structuredContent: freshSnapshot,
+            content: [{ type: "text", text: `Đã đổi chiến lược Codex sang '${updated.strategy}'.` }],
+            structuredContent: fresh,
           };
         }
-
         case "set_default_model": {
           if (parsed.alias && parsed.alias.trim().length > 0) {
             const perAcc = poolManager.setAccountPreferredModel(
               parsed.alias,
               parsed.model ?? null
             );
-            const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
-            const msg = perAcc.preferredModel
-              ? `Đã gán model riêng '${perAcc.preferredModel}' cho tài khoản '${perAcc.alias}'.`
-              : `Đã đưa tài khoản '${perAcc.alias}' về dùng model mặc định chung.`;
+            const fresh = await buildUnifiedStatusPayload(false);
             return {
-              content: [{ type: "text", text: msg }],
-              structuredContent: freshSnapshot,
+              content: [{ type: "text", text: `Đã cập nhật model cho Codex '${perAcc.alias}'.` }],
+              structuredContent: fresh,
             };
           }
           if (!parsed.model && !parsed.reasoning_effort) {
@@ -668,83 +815,259 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
             parsed.model,
             parsed.reasoning_effort
           );
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [
               {
                 type: "text",
-                text: `Đã cập nhật cấu hình mặc định chung: model='${updated.defaultModel}', reasoning_effort='${updated.defaultReasoningEffort}'.`,
+                text: `Đã cập nhật Codex mặc định: ${updated.defaultModel} (${updated.defaultReasoningEffort}).`,
               },
             ],
-            structuredContent: freshSnapshot,
+            structuredContent: fresh,
           };
         }
-
         case "toggle_account": {
           if (!parsed.alias || typeof parsed.enabled !== "boolean") {
-            throw new Error("Cần truyền đủ 'alias' và 'enabled' (true/false).");
+            throw new Error("Cần truyền đủ 'alias' và 'enabled'.");
           }
           const toggled = poolManager.toggleAccount(parsed.alias, parsed.enabled);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [
               {
                 type: "text",
-                text: `Đã ${parsed.enabled ? "BẬT" : "TẠM TẮT"} tài khoản '${toggled.alias}'.`,
+                text: `Đã ${parsed.enabled ? "bật" : "tắt"} tài khoản Codex '${toggled.alias}'.`,
               },
             ],
-            structuredContent: freshSnapshot,
+            structuredContent: fresh,
           };
         }
-
         case "clear_cooldown": {
           const cleared = poolManager.clearCooldownAndErrors(parsed.alias);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
-          const targetDesc = cleared.normalizedAlias
-            ? `tài khoản '${cleared.normalizedAlias}'`
-            : "toàn bộ dàn tài khoản";
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [
               {
                 type: "text",
-                text: `Đã xóa cờ tạm nghỉ hạn mức (cooldown) và lỗi cũ cho ${targetDesc}.`,
+                text: `Đã gỡ tạm nghỉ cho Codex ${cleared.normalizedAlias ?? "toàn bộ dàn tài khoản"}.`,
               },
             ],
-            structuredContent: freshSnapshot,
+            structuredContent: fresh,
           };
         }
-
         case "remove_account": {
-          if (!parsed.alias) {
-            throw new Error("Cần truyền 'alias' của tài khoản phụ muốn gỡ.");
-          }
+          if (!parsed.alias) throw new Error("Cần truyền 'alias'.");
           const removed = poolManager.removeAccount(parsed.alias);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
-            content: [
-              {
-                type: "text",
-                text: `Đã gỡ tài khoản '${removed.alias}' khỏi danh sách điều phối. Tài khoản ưu tiên hiện tại: '${removed.state.activeAccount}'.`,
-              },
-            ],
-            structuredContent: freshSnapshot,
+            content: [{ type: "text", text: `Đã gỡ tài khoản Codex '${removed.alias}'.` }],
+            structuredContent: fresh,
           };
         }
-
         case "reset_stats": {
-          const resetRes = poolManager.resetUsageStats(parsed.alias);
-          const freshSnapshot = poolManager.buildPanelSnapshot(binaryInfo);
-          const scopeDesc = resetRes.normalizedAlias
-            ? `tài khoản '${resetRes.normalizedAlias}'`
-            : "toàn bộ dàn tài khoản";
+          poolManager.resetUsageStats(parsed.alias);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: "Đã đặt lại bộ đếm token cho Codex." }],
+            structuredContent: fresh,
+          };
+        }
+      }
+    }
+
+    if (name === "claude_account_manage") {
+      const parsed = ClaudeAccountManageSchema.parse(rawArgs ?? {});
+
+      switch (parsed.action) {
+        case "login_browser": {
+          const claudeBin = resolveClaudeBinary();
+          const targetAlias = parsed.alias?.trim() || "default";
+          const launch = await providerStore.launchClaudeLoginFlow(
+            targetAlias,
+            {
+              executablePath: claudeBin.executablePath,
+              prefixArgs: claudeBin.prefixArgs,
+            },
+            parsed.label,
+            parsed.model
+          );
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: JSON.stringify(launch, null, 2) }],
+            structuredContent: { ...launch, provider: "claude", snapshot: fresh },
+          };
+        }
+        case "set_active": {
+          if (!parsed.alias) throw new Error("Cần truyền 'alias' tài khoản Claude.");
+          const st = providerStore.setActiveClaudeAccount(parsed.alias);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã đặt '${st.claude.activeAccount}' làm tài khoản Claude ưu tiên.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "set_strategy": {
+          if (!parsed.strategy) throw new Error("Cần truyền 'strategy'.");
+          const st = providerStore.setClaudeStrategy(parsed.strategy);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã đổi chiến lược Claude sang '${st.claude.strategy}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "set_default_model": {
+          if (parsed.alias && parsed.alias.trim().length > 0) {
+            const rec = providerStore.setClaudeAccountPreferredModel(
+              parsed.alias,
+              parsed.model ?? null
+            );
+            const fresh = await buildUnifiedStatusPayload(false);
+            return {
+              content: [{ type: "text", text: `Đã cập nhật model cho Claude '${rec.alias}'.` }],
+              structuredContent: fresh,
+            };
+          }
+          if (!parsed.model) throw new Error("Cần truyền 'model' cho Claude.");
+          const st = providerStore.setClaudeDefaultModel(parsed.model);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã đặt model Claude mặc định: ${st.claude.defaultModel}.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "toggle_account": {
+          if (!parsed.alias || typeof parsed.enabled !== "boolean") {
+            throw new Error("Cần truyền đủ 'alias' và 'enabled'.");
+          }
+          const rec = providerStore.toggleClaudeAccount(parsed.alias, parsed.enabled);
+          const fresh = await buildUnifiedStatusPayload(false);
           return {
             content: [
               {
                 type: "text",
-                text: `Đã đặt lại bộ đếm token và lịch sử lượt gọi cho ${scopeDesc}.`,
+                text: `Đã ${parsed.enabled ? "bật" : "tắt"} tài khoản Claude '${rec.alias}'.`,
               },
             ],
-            structuredContent: freshSnapshot,
+            structuredContent: fresh,
+          };
+        }
+        case "clear_cooldown": {
+          const cleared = providerStore.clearClaudeCooldown(parsed.alias);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Đã gỡ tạm nghỉ cho Claude ${cleared.normalizedAlias ?? "toàn bộ dàn tài khoản"}.`,
+              },
+            ],
+            structuredContent: fresh,
+          };
+        }
+        case "remove_account": {
+          if (!parsed.alias) throw new Error("Cần truyền 'alias' tài khoản Claude cần gỡ.");
+          const removed = providerStore.removeClaudeAccount(parsed.alias);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã gỡ tài khoản Claude '${removed.alias}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "reset_stats": {
+          providerStore.resetProviderStats("claude");
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: "Đã đặt lại bộ đếm token cho Claude Code." }],
+            structuredContent: fresh,
+          };
+        }
+      }
+    }
+
+    if (name === "provider_manage") {
+      const parsed = ProviderManageSchema.parse(rawArgs ?? {});
+
+      switch (parsed.action) {
+        case "set_active_provider": {
+          if (!parsed.provider) throw new Error("Cần truyền 'provider'.");
+          providerStore.setActiveProvider(parsed.provider);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã chuyển nhà cung cấp mặc định sang '${parsed.provider}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "upsert_profile": {
+          if (!parsed.profile_id || !parsed.base_url || !parsed.default_model) {
+            throw new Error("Cần truyền đủ 'profile_id', 'base_url' và 'default_model'.");
+          }
+          const saved = providerStore.upsertOpenAiCompatProfile({
+            id: parsed.profile_id,
+            name: parsed.name,
+            preset: parsed.preset,
+            baseUrl: parsed.base_url,
+            defaultModel: parsed.default_model,
+            apiKey: parsed.api_key,
+            apiKeyEnvVar: parsed.api_key_env_var,
+            setActive: parsed.set_active ?? true,
+          });
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Đã lưu cấu hình API '${saved.name}' (${saved.id}) — Model: ${saved.defaultModel}.`,
+              },
+            ],
+            structuredContent: fresh,
+          };
+        }
+        case "set_active_profile": {
+          if (!parsed.profile_id) throw new Error("Cần truyền 'profile_id'.");
+          providerStore.setActiveOpenAiCompatProfile(parsed.profile_id);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã chọn profile API '${parsed.profile_id}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "remove_profile": {
+          if (!parsed.profile_id) throw new Error("Cần truyền 'profile_id'.");
+          const removed = providerStore.removeOpenAiCompatProfile(parsed.profile_id);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: `Đã xóa cấu hình API '${removed.id}'.` }],
+            structuredContent: fresh,
+          };
+        }
+        case "probe_profile": {
+          if (!parsed.profile_id) throw new Error("Cần truyền 'profile_id'.");
+          const normalizedId = ProviderStoreManager.validateIdentifier(
+            parsed.profile_id,
+            "Mã profile API"
+          );
+          const probe = await openAiCompatRunner.probeProfileLive(normalizedId);
+          const fresh = await buildUnifiedStatusPayload(false);
+          const matching = fresh.openaiCompat?.profiles.find(
+            (p) => p.id === normalizedId
+          );
+          if (matching) {
+            matching.liveProbeStatus = probe.status;
+            matching.liveProbeDetail = probe.detail;
+            matching.discoveredModels = probe.discoveredModels;
+          }
+          return {
+            content: [{ type: "text", text: `[${normalizedId}] ${probe.detail}` }],
+            structuredContent: fresh,
+          };
+        }
+        case "reset_stats": {
+          poolManager.resetUsageStats();
+          providerStore.resetProviderStats("all");
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [{ type: "text", text: "Đã đặt lại bộ đếm token cho toàn bộ các nhà cung cấp." }],
+            structuredContent: fresh,
           };
         }
       }
@@ -758,7 +1081,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
     const message = err instanceof Error ? err.message : String(err);
     return {
       isError: true,
-      content: [{ type: "text", text: `Lỗi ChatGPT Codex Bridge: ${message}` }],
+      content: [{ type: "text", text: `Lỗi AI Model Bridge: ${message}` }],
     };
   }
 });
@@ -766,10 +1089,10 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function bootstrapServer(): Promise<void> {
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  console.error("ChatGPT & Codex Multi-Account MCP App Server running on stdio.");
+  console.error("Codex, Claude & Multi-Provider MCP App Server v2.0.0 running on stdio.");
 }
 
 bootstrapServer().catch((fatalErr: unknown) => {
-  console.error("Fatal startup error in ChatGPT Codex MCP Server:", fatalErr);
+  console.error("Fatal startup error in AI Bridge MCP Server:", fatalErr);
   process.exit(1);
 });

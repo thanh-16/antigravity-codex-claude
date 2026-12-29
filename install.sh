@@ -14,7 +14,7 @@ echo "    Node.js: $(node -v)"
 if [[ "${SCRIPT_DIR}" != "${PLUGIN_DIR}" ]]; then
   echo "==> Installing plugin into ${PLUGIN_DIR}..."
   mkdir -p "${PLUGIN_DIR}"
-  for item in plugin.json mcp_config.json README.md LICENSE assets skills server; do
+  for item in plugin.json mcp_config.json README.md SECURITY.md LICENSE assets skills server; do
     if [[ -e "${SCRIPT_DIR}/${item}" ]]; then
       rm -rf "${PLUGIN_DIR:?}/${item}"
       cp -R "${SCRIPT_DIR}/${item}" "${PLUGIN_DIR}/${item}"
@@ -22,14 +22,17 @@ if [[ "${SCRIPT_DIR}" != "${PLUGIN_DIR}" ]]; then
   done
 fi
 
-echo "==> Installing dependencies & building MCP Server + MCP App UI..."
+echo "==> Installing dependencies & building MCP Server + MCP App UI (v2.0.0)..."
 cd "${PLUGIN_DIR}/server"
 npm ci
 npm run build
 
 echo ""
-echo "Installed chatgpt-codex plugin successfully!"
+echo "Installed Codex · Claude · AI Bridge plugin successfully!"
 echo "Next steps:"
-echo "  1. Ensure OpenAI Codex CLI is installed (OpenAI ChatGPT/Codex extension or: npm i -g @openai/codex)."
+echo "  1. Install any provider CLI you want to use:"
+echo "     - OpenAI Codex:  npm install -g @openai/codex"
+echo "     - Claude Code:   npm install -g @anthropic-ai/claude-code"
+echo "     - DeepSeek/OpenRouter/Groq/Ollama: configure right inside the MCP App panel"
 echo "  2. Restart or refresh Google Antigravity."
-echo "  3. Ask Antigravity: 'Mở bảng điều khiển ChatGPT & Codex' and sign in with your ChatGPT account."
+echo "  3. Ask Antigravity: 'Mở bảng điều khiển Codex & Claude'."

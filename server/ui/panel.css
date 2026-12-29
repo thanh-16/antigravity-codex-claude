@@ -257,6 +257,65 @@ input:focus-visible {
   animation: spin-slow 900ms linear infinite;
 }
 
+/* Provider Switcher Strip */
+.provider-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-card);
+}
+
+.provider-btn {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-ctrl);
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 140ms var(--ease-ui), border-color 140ms var(--ease-ui),
+    color 140ms var(--ease-ui);
+}
+
+.provider-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.provider-btn.active {
+  background: var(--bg-raised);
+  border-color: var(--accent-ring);
+  color: var(--text-primary);
+}
+
+.notice-box {
+  padding: 12px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
 /* Unified Overview Surface (Account Strip + Real Token Telemetry) */
 .overview-card {
   background: var(--bg-surface);

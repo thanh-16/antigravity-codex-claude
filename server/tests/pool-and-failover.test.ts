@@ -506,7 +506,7 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
     assert.match(res.outputText, /gpt-6\.2-sol/);
   });
 
-  it("serves all 5 MCP tools and MCP App ui:// resource cleanly over live JSON-RPC Stdio transport", async () => {
+  it("serves all 7 MCP tools and MCP App ui:// resource cleanly over live JSON-RPC Stdio transport", async () => {
     const currentFile = fileURLToPath(import.meta.url);
     const serverRoot = path.resolve(path.dirname(currentFile), "..", "..");
     const entryScript = path.join(serverRoot, "dist", "index.js");
@@ -522,6 +522,7 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
     }
     childEnv.CODEX_ACCOUNTS_DIR = poolDir;
     childEnv.CODEX_DEFAULT_HOME_DIR = defaultHome;
+    childEnv.CLAUDE_DEFAULT_CONFIG_DIR = path.join(path.dirname(poolDir), "fake-claude-home");
 
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -531,7 +532,7 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
     });
 
     const client = new Client(
-      { name: "bridge-e2e-verifier", version: "1.1.0" },
+      { name: "bridge-e2e-verifier", version: "2.0.0" },
       { capabilities: {} }
     );
 
@@ -540,11 +541,13 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
       const listedTools = await client.listTools();
       const toolNames = listedTools.tools.map((tool) => tool.name).sort();
       assert.deepStrictEqual(toolNames, [
+        "claude_account_manage",
         "codex_account_manage",
         "codex_accounts_status",
         "codex_ask",
         "codex_panel",
         "codex_review",
+        "provider_manage",
       ]);
 
       const panelTool = listedTools.tools.find((tool) => tool.name === "codex_panel");
@@ -559,6 +562,12 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
         panelMeta?.["com.google.antigravity/ui"]?.entrypoints?.map((ep) => ep.type),
         ["aux_pane", "global"]
       );
+
+      const providerTool = listedTools.tools.find((tool) => tool.name === "provider_manage");
+      const providerMeta = providerTool?._meta as
+        | { ui?: { visibility?: string[] } }
+        | undefined;
+      assert.deepStrictEqual(providerMeta?.ui?.visibility, ["app"]);
 
       const listedResources = await client.listResources();
       assert.strictEqual(
@@ -579,7 +588,7 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
       };
       assert.strictEqual(firstContent.mimeType, "text/html;profile=mcp-app");
       assert.strictEqual((firstContent.text?.length ?? 0) > 2000, true);
-      assert.match(firstContent.text ?? "", /ChatGPT &amp; Codex Control Panel/);
+      assert.match(firstContent.text ?? "", /Codex · Claude · AI Bridge/);
 
       const panelResp = await client.callTool({
         name: "codex_panel",
@@ -588,15 +597,49 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
       assert.notStrictEqual(panelResp.isError, true);
 
       const structured = panelResp.structuredContent as {
+        activeProvider: string;
         poolConfigFile: string;
         defaultModel: string;
         availableModels: Array<{ slug: string }>;
         totalUsage: { inputTokens: number };
+        claude: { defaultModel: string; accounts: Array<{ alias: string }> };
+        openaiCompat: { profiles: Array<{ id: string; apiKeyMasked: string | null }> };
       };
+      assert.strictEqual(structured.activeProvider, "codex");
       assert.strictEqual(structured.poolConfigFile, path.join(poolDir, "pool.json"));
       assert.strictEqual(structured.defaultModel, "gpt-6.3-astra");
       assert.strictEqual(structured.availableModels.length > 0, true);
       assert.strictEqual(structured.totalUsage.inputTokens, 0);
+      assert.strictEqual(structured.claude.accounts[0]?.alias, "default");
+
+      // E2E verify claude_account_manage & provider_manage over live Stdio transport
+      const claudeStratResp = await client.callTool({
+        name: "claude_account_manage",
+        arguments: { action: "set_strategy", strategy: "round-robin" },
+      });
+      assert.notStrictEqual(claudeStratResp.isError, true);
+      const claudeStratData = claudeStratResp.structuredContent as {
+        claude: { routingStrategy: string };
+      };
+      assert.strictEqual(claudeStratData.claude.routingStrategy, "round-robin");
+
+      const upsertResp = await client.callTool({
+        name: "provider_manage",
+        arguments: {
+          action: "upsert_profile",
+          profile_id: "deepseek",
+          name: "DeepSeek",
+          preset: "deepseek",
+          base_url: "https://api.deepseek.com/v1",
+          default_model: "deepseek-reasoner",
+          api_key: "sk-e2e-live-secret-9999",
+          set_active: true,
+        },
+      });
+      assert.notStrictEqual(upsertResp.isError, true);
+      const upsertJson = JSON.stringify(upsertResp);
+      assert.strictEqual(upsertJson.includes("sk-e2e-live-secret-9999"), false);
+      assert.match(upsertJson, /sk-•••9999/);
     } finally {
       await client.close();
     }

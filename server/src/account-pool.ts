@@ -8,6 +8,7 @@ import {
   extractDeviceAuthChallenge,
   stripAnsiCodes,
 } from "./error-classifier.js";
+import { buildFilteredChildEnv } from "./path-guard.js";
 import type {
   AccountHealthEntry,
   AccountRecord,
@@ -954,8 +955,9 @@ export class AccountPoolManager {
   }
 
   public buildPanelSnapshot(
-    binaryInfo: ResolvedBinary,
-    nowUtc: Date = new Date()
+    binaryInfo: ResolvedBinary | null,
+    nowUtc: Date = new Date(),
+    binaryError: string | null = null
   ): PanelSnapshotPayload {
     const { state, entries } = this.buildHealthSnapshot(nowUtc);
     let totalUsage = createZeroTokenUsage();
@@ -967,6 +969,7 @@ export class AccountPoolManager {
 
     return {
       binary: binaryInfo,
+      binaryError,
       poolConfigFile: this.paths.poolFilePath,
       routingStrategy: state.strategy,
       activePrimaryAccount: state.activeAccount,
@@ -977,7 +980,10 @@ export class AccountPoolManager {
       totalCalls,
       totalUsage,
       accounts: entries,
-      recentActivity: state.recentActivity,
+      recentActivity: state.recentActivity.map((item) => ({
+        ...item,
+        provider: item.provider ?? "codex",
+      })),
     };
   }
 
@@ -1012,10 +1018,9 @@ export class AccountPoolManager {
       ...(mode === "device" ? ["login", "--device-auth"] : ["login"]),
     ];
 
-    const childEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+    const childEnv: NodeJS.ProcessEnv = buildFilteredChildEnv("codex", {
       CODEX_HOME: account.codexHomePath,
-    };
+    });
 
     const child = spawn(executableSpec.executablePath, cliArgs, {
       env: childEnv,

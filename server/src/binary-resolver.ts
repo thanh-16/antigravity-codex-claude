@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { canonicalizePathForComparison, isSameOrInsidePath } from "./path-guard.js";
 import type { BinarySource, ResolvedBinary } from "./types.js";
 
 interface ExtensionCandidate {
@@ -106,11 +107,16 @@ function scanExtensionRoot(
   return candidates;
 }
 
+export type ShimTargetKind = "codex" | "claude";
+
 /**
  * Resolves a Windows npm .cmd shim to a direct shell-free executable spec
- * (either node.exe + codex.js or an underlying native codex.exe) without ever spawning a shell.
+ * (either node.exe + entry js or an underlying native .exe) without ever spawning a shell.
  */
-export function resolveNpmShimWithoutShell(shimPath: string): DirectExecutableSpec | null {
+export function resolveNpmShimWithoutShell(
+  shimPath: string,
+  expectedKind?: ShimTargetKind
+): DirectExecutableSpec | null {
   const lower = shimPath.toLowerCase();
   if (!lower.endsWith(".cmd") && !lower.endsWith(".bat")) {
     if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
@@ -119,11 +125,29 @@ export function resolveNpmShimWithoutShell(shimPath: string): DirectExecutableSp
     return { executablePath: shimPath, prefixArgs: [] };
   }
 
+  const baseName = path.basename(lower);
+  const inferredKind: ShimTargetKind | null =
+    expectedKind ??
+    (baseName.startsWith("claude")
+      ? "claude"
+      : baseName.startsWith("codex")
+        ? "codex"
+        : null);
+
   const shimDir = path.dirname(shimPath);
-  const standardNpmJsCandidates = [
-    path.join(shimDir, "node_modules", "@openai", "codex", "bin", "codex.js"),
-    path.join(shimDir, "..", "node_modules", "@openai", "codex", "bin", "codex.js"),
-  ];
+  const standardNpmJsCandidates: string[] = [];
+
+  if (inferredKind === "codex") {
+    standardNpmJsCandidates.push(
+      path.join(shimDir, "node_modules", "@openai", "codex", "bin", "codex.js"),
+      path.join(shimDir, "..", "node_modules", "@openai", "codex", "bin", "codex.js")
+    );
+  } else if (inferredKind === "claude") {
+    standardNpmJsCandidates.push(
+      path.join(shimDir, "node_modules", "@anthropic-ai", "claude-code", "cli.js"),
+      path.join(shimDir, "..", "node_modules", "@anthropic-ai", "claude-code", "cli.js")
+    );
+  }
 
   for (const candidateJs of standardNpmJsCandidates) {
     const resolvedJs = path.resolve(candidateJs);
@@ -134,10 +158,20 @@ export function resolveNpmShimWithoutShell(shimPath: string): DirectExecutableSp
 
   try {
     const shimContent = fs.readFileSync(shimPath, "utf8").slice(0, 4096);
-    const relativeScriptMatch = /"%~dp0\\([^"\r\n]+\.(?:js|mjs|cjs|exe))"/i.exec(shimContent);
+    const relativeScriptMatch =
+      /"%(?:~dp0|dp0%)\\([^"\r\n]+\.(?:js|mjs|cjs|exe))"/i.exec(shimContent);
     if (relativeScriptMatch?.[1]) {
       const extractedTarget = path.resolve(shimDir, relativeScriptMatch[1]);
       if (fs.existsSync(extractedTarget)) {
+        const canonicalTarget = canonicalizePathForComparison(extractedTarget);
+        const canonicalShimDir = canonicalizePathForComparison(shimDir);
+        const canonicalParentDir = canonicalizePathForComparison(path.dirname(shimDir));
+        if (
+          !isSameOrInsidePath(canonicalTarget, canonicalShimDir) &&
+          !isSameOrInsidePath(canonicalTarget, canonicalParentDir)
+        ) {
+          return null;
+        }
         if (extractedTarget.toLowerCase().endsWith(".exe")) {
           return { executablePath: extractedTarget, prefixArgs: [] };
         }
@@ -165,7 +199,7 @@ function findOnSystemPath(): DirectExecutableSpec | null {
       if (!fs.existsSync(fullPath)) {
         continue;
       }
-      const resolvedSpec = resolveNpmShimWithoutShell(fullPath);
+      const resolvedSpec = resolveNpmShimWithoutShell(fullPath, "codex");
       if (resolvedSpec) {
         return resolvedSpec;
       }
@@ -219,7 +253,7 @@ export function resolveCodexBinary(customHomeDir?: string): ResolvedBinary {
   let resolvedResult: ResolvedBinary | null = null;
 
   if (envOverride && fs.existsSync(envOverride)) {
-    const directSpec = resolveNpmShimWithoutShell(envOverride);
+    const directSpec = resolveNpmShimWithoutShell(envOverride, "codex");
     if (!directSpec) {
       throw new Error(
         `CODEX_BIN_PATH ('${envOverride}') trỏ tới tệp batch (.cmd/.bat) không an toàn. Hãy trỏ trực tiếp tới codex.exe hoặc codex.js.`
@@ -291,4 +325,18 @@ export function resolveCodexBinary(customHomeDir?: string): ResolvedBinary {
   }
 
   return resolvedResult;
+}
+
+export function resolveCodexBinarySafe(): {
+  binary: ResolvedBinary | null;
+  error: string | null;
+} {
+  try {
+    return { binary: resolveCodexBinary(), error: null };
+  } catch (err: unknown) {
+    return {
+      binary: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
