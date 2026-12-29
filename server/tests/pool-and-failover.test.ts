@@ -673,9 +673,31 @@ describe("ChatGPT Codex Multi-Account Bridge & MCP App Suite", () => {
         claudeTool?.inputSchema as { properties?: { action?: { enum?: string[] } } }
       )?.properties?.action?.enum ?? [];
       assert.strictEqual(codexActions.includes("set_reuse_sessions"), true);
+      assert.strictEqual(codexActions.includes("set_fast_mode"), true);
       assert.strictEqual(codexActions.includes("reset_sessions"), true);
       assert.strictEqual(claudeActions.includes("set_reuse_sessions"), false);
+      assert.strictEqual(claudeActions.includes("set_fast_mode"), false);
       assert.strictEqual(claudeActions.includes("reset_sessions"), false);
+
+      const fastOnResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "set_fast_mode", enabled: true },
+      });
+      assert.notStrictEqual(fastOnResp.isError, true);
+      assert.strictEqual(
+        (fastOnResp.structuredContent as { fastMode?: boolean }).fastMode,
+        true
+      );
+
+      const fastOffResp = await client.callTool({
+        name: "codex_account_manage",
+        arguments: { action: "set_fast_mode", enabled: false },
+      });
+      assert.notStrictEqual(fastOffResp.isError, true);
+      assert.strictEqual(
+        (fastOffResp.structuredContent as { fastMode?: boolean }).fastMode,
+        false
+      );
 
       const disableSesResp = await client.callTool({
         name: "codex_account_manage",

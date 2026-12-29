@@ -178,12 +178,22 @@ export function maskSecretKey(rawKey: string | null | undefined): string | null 
 }
 
 function killLoginChildTree(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
   if (process.platform === "win32" && child.pid) {
     try {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         shell: false,
+      });
+      killer.on("error", () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore fallback kill error
+        }
       });
       killer.unref();
       return;

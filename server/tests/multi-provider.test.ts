@@ -28,7 +28,11 @@ import {
   sanitizeErrorSnippet,
   type PinnedHttpRequest,
 } from "../src/openai-compat-runner.js";
-import { loadSafeContextFiles } from "../src/path-guard.js";
+import {
+  cleanupIsolatedFallbackWorkingDir,
+  getIsolatedFallbackWorkingDir,
+  loadSafeContextFiles,
+} from "../src/path-guard.js";
 import { maskSecretKey, ProviderStoreManager } from "../src/provider-store.js";
 import {
   isBlockedNonPublicIp,
@@ -1312,5 +1316,209 @@ describe("Multi-Provider (Claude Code & OpenAI-Compatible) Security & Failover S
     );
     const afterFailIn = pool.loadState().accounts[0]!.tokenUsage.inputTokens;
     assert.strictEqual(afterFailIn - beforeFailIn, 2000);
+  });
+
+  it("supports 1-turn fastMode + contextFiles across Codex & Claude, quota-aware 0% account skip, and setActiveAccount auto-enable", async () => {
+    const root = createTempDir("codex-v24-fast-");
+    const codexHome = path.join(root, ".codex");
+    const poolDir = path.join(root, ".codex-accounts");
+    const claudeHome = path.join(root, ".claude");
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(poolDir, { recursive: true });
+    fs.mkdirSync(claudeHome, { recursive: true });
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "service.ts"), "export const sum = (a: number, b: number) => a + b;\n", "utf8");
+    fs.writeFileSync(path.join(repo, ".env"), "SECRET_DB_URL=postgres://secret\n", "utf8");
+
+    const pool = new AccountPoolManager({ poolDir, defaultCodexHomePath: codexHome });
+    assert.strictEqual(pool.loadState().defaultReasoningEffort, "medium");
+
+    // Verify isolated fallback CWD uses unpredictable mkdtemp directory (CWE-377 safe)
+    const iso1 = getIsolatedFallbackWorkingDir();
+    assert.match(path.basename(iso1), /^codex-mcp-cwd-[A-Za-z0-9_-]+$/);
+    assert.strictEqual(fs.lstatSync(iso1).isSymbolicLink(), false);
+    assert.strictEqual(getIsolatedFallbackWorkingDir(), iso1);
+    cleanupIsolatedFallbackWorkingDir();
+    const iso2 = getIsolatedFallbackWorkingDir();
+    assert.notStrictEqual(iso2, iso1);
+
+    const accExpired = pool.ensureAccountEntry("acc-expired");
+    const acc2 = pool.ensureAccountEntry("acc-2");
+    fs.writeFileSync(path.join(codexHome, "auth.json"), '{"t":"1"}', "utf8");
+    fs.writeFileSync(path.join(accExpired.codexHomePath, "auth.json"), '{"t":"exp"}', "utf8");
+    fs.writeFileSync(path.join(acc2.codexHomePath, "auth.json"), '{"t":"2"}', "utf8");
+    // Mark acc-expired as 401 AUTH_EXPIRED
+    pool.recordHealthCheckIssue("acc-expired", "AUTH_EXPIRED", "Expired token");
+
+    // Disabling acc-2 then calling setActiveAccount("acc-2") MUST auto-enable it
+    pool.toggleAccount("acc-2", false);
+    assert.strictEqual(pool.loadState().accounts.find((a) => a.alias === "acc-2")?.isEnabled, false);
+    pool.setActiveAccount("acc-2");
+    assert.strictEqual(pool.loadState().accounts.find((a) => a.alias === "acc-2")?.isEnabled, true);
+    pool.setActiveAccount("default");
+
+    const invocations: RawProcessInvocation[] = [];
+    const runner = new CodexRunner(
+      pool,
+      async (inv) => {
+        invocations.push(inv);
+        return {
+          exitCode: 0,
+          stdoutText: "",
+          stderrText: "",
+          lastMessageText: "Fast answer",
+          threadId: inv.cliArgs.includes("resume") ? "thr_fast_1" : "thr_fast_1",
+          tokenUsage: {
+            inputTokens: 4000,
+            cachedInputTokens: 3200,
+            cacheWriteInputTokens: 0,
+            outputTokens: 40,
+            reasoningOutputTokens: 0,
+          },
+          didTimeout: false,
+        };
+      },
+      "mock-codex.exe",
+      () => [],
+      async (qInv) => {
+        const isDefault = qInv.codexHomePath === codexHome;
+        return {
+          fetchedAtUtc: new Date().toISOString(),
+          planType: isDefault ? "team" : "plus",
+          ordinaryUsageAllowed: !isDefault,
+          primary: {
+            usedPercent: isDefault ? 100 : 10,
+            remainingPercent: isDefault ? 0 : 90,
+            windowDurationMins: 300,
+            resetsAtUtc: null,
+          },
+          secondary: null,
+          hasCredits: false,
+          unlimitedCredits: false,
+          creditBalance: null,
+          todayTokens: 0,
+          lifetimeTokens: 0,
+        };
+      }
+    );
+
+    // Warm quota cache: default has 0% remaining (ordinaryUsageAllowed=false), acc-expired is 401 (null), acc-2 has 90%
+    const state = pool.loadState();
+    for (const a of state.accounts) {
+      await runner.fetchAccountQuota(a, true);
+    }
+
+    // 1. 3-tier routing: skips 0% 'default' to healthy 'acc-2', NEVER promoting 401 'acc-expired' ahead!
+    // 2. fastMode=true + contextFiles injects service.ts into stdin and runs in isolated CWD (NOT repo)!
+    const fastRes = await runner.runAsk({
+      prompt: "Review sum()",
+      workspaceDir: repo,
+      contextFiles: ["src/service.ts"],
+      fastMode: true,
+    });
+    assert.strictEqual(fastRes.executedAccount, "acc-2");
+    assert.strictEqual(fastRes.fastModeUsed, true);
+    assert.strictEqual(invocations.length, 1);
+    assert.notStrictEqual(invocations[0]!.workingDir, repo);
+    assert.strictEqual(invocations[0]!.stdinPrompt?.includes("export const sum"), true);
+
+    // Follow-up fastMode=true WITHOUT contextFiles injects 1-turn no-shell guidance and resumes thr_fast_1
+    const fastTurn2 = await runner.runAsk({
+      prompt: "Follow up fast",
+      workspaceDir: repo,
+      fastMode: true,
+    });
+    assert.strictEqual(fastTurn2.resumedSession, true);
+    assert.strictEqual(
+      invocations[1]!.stdinPrompt?.includes("không chạy công cụ shell"),
+      true
+    );
+
+    // Global pool.setFastMode(true) with workspaceDir & NO contextFiles keeps repo CWD (does not blind repo!)
+    pool.setFastMode(true);
+    const smartGlobalFast = await runner.runAsk({
+      prompt: "Find entry point in repo",
+      workspaceDir: repo,
+    });
+    assert.strictEqual(smartGlobalFast.fastModeUsed, true);
+    assert.strictEqual(invocations[2]!.workingDir, repo);
+    assert.strictEqual(
+      invocations[2]!.stdinPrompt?.includes("Chế độ tiết kiệm quota"),
+      true
+    );
+    pool.setFastMode(false);
+
+    // When acc-2 is disabled so only 0%-cached 'default' (ready) and 401 'acc-expired' (degraded) remain,
+    // 'default' MUST still run BEFORE degraded 'acc-expired'!
+    pool.toggleAccount("acc-2", false);
+    const fallbackOrderRes = await runner.runAsk({
+      prompt: "Try remaining ready before degraded",
+      fastMode: true,
+    });
+    assert.strictEqual(fallbackOrderRes.executedAccount, "default");
+    pool.toggleAccount("acc-2", true);
+
+    const repoTurn = await runner.runAsk({
+      prompt: "Full repo scan",
+      workspaceDir: repo,
+      fastMode: false,
+    });
+    assert.strictEqual(repoTurn.resumedSession, false);
+    assert.strictEqual(invocations[4]!.workingDir, repo);
+
+    // Sensitive file (.env) in contextFiles MUST still be blocked on Codex & Claude
+    await assert.rejects(
+      () =>
+        runner.runAsk({
+          prompt: "Leak env",
+          workspaceDir: repo,
+          contextFiles: [".env"],
+          fastMode: true,
+        }),
+      /nhạy cảm/
+    );
+
+    const store = new ProviderStoreManager({
+      baseDir: poolDir,
+      defaultClaudeConfigDir: claudeHome,
+    });
+    fs.writeFileSync(path.join(claudeHome, ".credentials.json"), '{"oauth":true}', "utf8");
+    let claudeStdin = "";
+    const claudeRunner = new ClaudeRunner(
+      store,
+      () => [],
+      async (cInv: ClaudeProcessInvocation) => {
+        claudeStdin = cInv.stdinPrompt;
+        return {
+          exitCode: 0,
+          stdoutText: JSON.stringify({
+            type: "result",
+            is_error: false,
+            result: "Claude context ok",
+            total_cost_usd: 0.001,
+            usage: { input_tokens: 100, output_tokens: 10 },
+          }),
+          stderrText: "",
+          didTimeout: false,
+        };
+      },
+      "mock-claude.exe"
+    );
+    await claudeRunner.runAsk({
+      prompt: "Analyze service",
+      workspaceDir: repo,
+      contextFiles: ["src/service.ts"],
+    });
+    assert.strictEqual(claudeStdin.includes("export const sum"), true);
+    await assert.rejects(
+      () =>
+        claudeRunner.runAsk({
+          prompt: "Leak env",
+          workspaceDir: repo,
+          contextFiles: [".env"],
+        }),
+      /nhạy cảm/
+    );
   });
 });

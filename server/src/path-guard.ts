@@ -101,10 +101,36 @@ export function isSameOrInsidePath(childCandidate: string, parentDir: string): b
   );
 }
 
+let cachedIsolatedWorkingDir: string | null = null;
+
 export function getIsolatedFallbackWorkingDir(): string {
-  const fallbackDir = path.join(os.tmpdir(), "codex-mcp-isolated-cwd");
-  fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
-  return fallbackDir;
+  if (cachedIsolatedWorkingDir && fs.existsSync(cachedIsolatedWorkingDir)) {
+    const stat = fs.lstatSync(cachedIsolatedWorkingDir);
+    if (stat.isDirectory() && !stat.isSymbolicLink()) {
+      return cachedIsolatedWorkingDir;
+    }
+  }
+  const freshDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-mcp-cwd-"));
+  try {
+    fs.chmodSync(freshDir, 0o700);
+  } catch {
+    // chmod is best-effort on Windows
+  }
+  cachedIsolatedWorkingDir = freshDir;
+  return freshDir;
+}
+
+export function cleanupIsolatedFallbackWorkingDir(): void {
+  if (!cachedIsolatedWorkingDir) {
+    return;
+  }
+  const dirToClean = cachedIsolatedWorkingDir;
+  cachedIsolatedWorkingDir = null;
+  try {
+    fs.rmSync(dirToClean, { recursive: true, force: true });
+  } catch {
+    // Ignore cleanup errors on exit
+  }
 }
 
 export function assertWorkspaceDirectorySafe(

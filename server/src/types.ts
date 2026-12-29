@@ -74,6 +74,7 @@ export interface PoolState {
   defaultReasoningEffort: ReasoningEffort;
   cooldownMinutesOnRateLimit: number;
   reuseSessions?: boolean;
+  fastMode?: boolean;
   accounts: AccountRecord[];
   recentActivity: UsageActivityEntry[];
 }
@@ -297,6 +298,7 @@ export interface PanelSnapshotPayload {
   defaultReasoningEffort: ReasoningEffort;
   cooldownMinutesOnRateLimit: number;
   reuseSessions?: boolean;
+  fastMode?: boolean;
   activeSessionCount?: number;
   availableModels: ModelCatalogEntry[];
   totalCalls: number;
@@ -320,8 +322,10 @@ export interface CodexAskOptions {
   reasoningEffort?: ReasoningEffort;
   account?: string;
   imagePaths?: string[];
+  contextFiles?: string[];
   timeoutSeconds?: number;
   newSession?: boolean;
+  fastMode?: boolean;
 }
 
 export type ReviewScope = "uncommitted" | "base_branch" | "commit";
@@ -348,6 +352,7 @@ export interface CodexRunSuccess {
   tokenUsage: TokenUsageMetrics;
   costUsd?: number;
   resumedSession?: boolean;
+  fastModeUsed?: boolean;
   sessionThreadId?: string | null;
   failoverHops: FailoverHop[];
 }

@@ -12,6 +12,7 @@ import {
   assertWorkspaceDirectorySafe,
   buildFilteredChildEnv,
   getIsolatedFallbackWorkingDir,
+  loadSafeContextFiles,
 } from "./path-guard.js";
 import { ProviderStoreManager } from "./provider-store.js";
 import type {
@@ -43,12 +44,22 @@ export function clearClaudeBinaryCache(): void {
 }
 
 function terminateClaudeTree(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
   if (process.platform === "win32" && child.pid) {
     try {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         shell: false,
+      });
+      killer.on("error", () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore fallback kill error
+        }
       });
       killer.unref();
       return;
@@ -417,9 +428,15 @@ const defaultGitDiffCollector: GitDiffCollectorFn = async (
     let stderr = "";
     let truncated = false;
 
+    const gitEnv = buildFilteredChildEnv("claude", {
+      GIT_TERMINAL_PROMPT: "0",
+    });
+    delete gitEnv.GIT_EXTERNAL_DIFF;
+    delete gitEnv.GIT_SSH_COMMAND;
+
     const child = spawn("git", hardenedGitArgs, {
       cwd: workspaceDir,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: gitEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: false,
@@ -626,17 +643,32 @@ export class ClaudeRunner {
       throw new Error("Nội dung câu hỏi (prompt) không được để trống.");
     }
 
-    const validWorkspace =
-      assertWorkspaceDirectorySafe(
-        options.workspaceDir,
-        this.getAllProtectedDirs(),
-        false
-      ) ?? getIsolatedFallbackWorkingDir();
+    const protectedDirs = this.getAllProtectedDirs();
+    const checkedWorkspace = assertWorkspaceDirectorySafe(
+      options.workspaceDir,
+      protectedDirs,
+      false
+    );
+    const loadedFiles = loadSafeContextFiles(
+      options.contextFiles,
+      checkedWorkspace ?? undefined,
+      protectedDirs
+    );
+    const validWorkspace = checkedWorkspace ?? getIsolatedFallbackWorkingDir();
+
+    let composedPrompt = prompt;
+    if (loadedFiles.length > 0) {
+      const blocks = loadedFiles.map(
+        (file) =>
+          `--- FILE: ${file.displayPath} ---\n${file.content}\n--- END FILE ---`
+      );
+      composedPrompt = `${prompt}\n\n[Các tệp liên quan đã đính kèm sẵn bên dưới — ưu tiên phân tích trực tiếp, chỉ dùng Read/Grep khi thật sự thiếu ngữ cảnh]\n${blocks.join("\n\n")}`;
+    }
 
     const timeoutSec = Math.min(Math.max(options.timeoutSeconds ?? 240, 15), 600);
     return await this.executeWithFailover({
       activityKind,
-      prompt,
+      prompt: composedPrompt,
       workingDir: validWorkspace,
       requestedAccount: options.account,
       requestedModel: options.model,

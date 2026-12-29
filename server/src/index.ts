@@ -20,6 +20,7 @@ import {
 } from "./claude-runner.js";
 import { CodexRunner, shutdownActiveCodexProcesses } from "./codex-runner.js";
 import { OpenAiCompatRunner } from "./openai-compat-runner.js";
+import { cleanupIsolatedFallbackWorkingDir } from "./path-guard.js";
 import { ProviderStoreManager } from "./provider-store.js";
 import type {
   CodexRunSuccess,
@@ -62,6 +63,7 @@ function cleanupAllSubprocesses(): void {
   providerStore.shutdownAllPendingLogins();
   shutdownActiveCodexProcesses();
   shutdownActiveClaudeProcesses();
+  cleanupIsolatedFallbackWorkingDir();
 }
 
 process.once("SIGINT", () => {
@@ -113,6 +115,7 @@ const CodexAskSchema = z.object({
   context_files: z.array(z.string().max(1024)).max(10).optional(),
   timeout_seconds: z.number().int().min(15).max(600).optional(),
   new_session: z.boolean().optional().default(false),
+  fast_mode: z.boolean().optional(),
 });
 
 const CodexReviewSchema = z.object({
@@ -138,6 +141,7 @@ const CodexAccountManageSchema = z.object({
     "set_strategy",
     "set_default_model",
     "set_reuse_sessions",
+    "set_fast_mode",
     "reset_sessions",
     "toggle_account",
     "clear_cooldown",
@@ -221,8 +225,9 @@ function formatExecutionFooter(result: CodexRunSuccess): string {
       ? ` | Chi phí: $${result.costUsd.toFixed(4)}`
       : "";
   const sessionPart = result.resumedSession ? " | Nối phiên (cache)" : "";
+  const fastPart = result.fastModeUsed ? " | 1-lượt nhanh" : "";
 
-  return `${result.outputText}\n\n---\n*Thực thi qua ${providerLabel} — Tài khoản/Profile: \`${result.executedAccount}\` | Model: \`${result.executedModel}\`${tokenPart}${costPart}${sessionPart} | Thời gian: ${seconds}s${hopNote}*`;
+  return `${result.outputText}\n\n---\n*Thực thi qua ${providerLabel} — Tài khoản/Profile: \`${result.executedAccount}\` | Model: \`${result.executedModel}\`${tokenPart}${costPart}${sessionPart}${fastPart} | Thời gian: ${seconds}s${hopNote}*`;
 }
 
 function loadPanelHtml(): string {
@@ -350,7 +355,8 @@ async function buildUnifiedStatusPayload(
         }
         entry.quota = await codexRunner.fetchAccountQuota(
           rec,
-          verifyLive ? false : refreshQuota
+          verifyLive ? false : refreshQuota,
+          !refreshQuota && !verifyLive
         );
       })
     );
@@ -394,7 +400,7 @@ async function buildUnifiedStatusPayload(
 const mcpServer = new Server(
   {
     name: "chatgpt-codex",
-    version: "2.3.0",
+    version: "2.4.0",
   },
   {
     capabilities: {
@@ -523,7 +529,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
             context_files: {
               type: "array",
               items: { type: "string" },
-              description: "Danh sách đường dẫn tệp văn bản chỉ-đọc trong workspace_dir để đính kèm khi gọi provider='openai-compat' (tối đa 10 tệp, tự chặn .env/khóa bí mật).",
+              description: "Danh sách tệp văn bản chỉ-đọc trong workspace_dir đính kèm sẵn cho Codex, Claude hoặc API (tối đa 10 tệp, tự chặn .env/khóa bí mật, giúp trả lời nhanh 1 lượt đỡ tốn quota quét repo).",
             },
             timeout_seconds: {
               type: "integer",
@@ -535,6 +541,10 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "boolean",
               default: false,
               description: "Đặt true để bắt đầu phiên hỏi mới (bỏ qua nối phiên cache cho Codex).",
+            },
+            fast_mode: {
+              type: "boolean",
+              description: "Đặt true để chạy Codex chế độ trực tiếp 1 lượt (không mở shell quét repo, tiết kiệm 80–95% quota khi đã đính kèm context_files hoặc hỏi trực tiếp).",
             },
           },
           required: ["prompt"],
@@ -611,6 +621,7 @@ mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
                 "set_strategy",
                 "set_default_model",
                 "set_reuse_sessions",
+                "set_fast_mode",
                 "reset_sessions",
                 "toggle_account",
                 "clear_cooldown",
@@ -740,6 +751,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
         const result = await claudeRunner.runAsk({
           prompt: parsed.prompt,
           workspaceDir: parsed.workspace_dir,
+          contextFiles: parsed.context_files,
           model: parsed.model,
           account: parsed.account,
           timeoutSeconds: parsed.timeout_seconds,
@@ -762,12 +774,14 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       const result = await codexRunner.runAsk({
         prompt: parsed.prompt,
         workspaceDir: parsed.workspace_dir,
+        contextFiles: parsed.context_files,
         model: parsed.model,
         reasoningEffort: parsed.reasoning_effort,
         account: parsed.account,
         imagePaths: parsed.image_paths,
         timeoutSeconds: parsed.timeout_seconds,
         newSession: parsed.new_session,
+        fastMode: parsed.fast_mode,
       });
       return { content: [{ type: "text", text: formatExecutionFooter(result) }] };
     }
@@ -926,6 +940,24 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
                 text: updated.reuseSessions
                   ? "Đã bật giữ phiên Codex (nối phiên ăn cache 80–95%)."
                   : "Đã tắt giữ phiên Codex (mỗi lượt mở phiên mới).",
+              },
+            ],
+            structuredContent: fresh,
+          };
+        }
+        case "set_fast_mode": {
+          if (typeof parsed.enabled !== "boolean") {
+            throw new Error("Cần truyền 'enabled' (true/false).");
+          }
+          const updated = poolManager.setFastMode(parsed.enabled);
+          const fresh = await buildUnifiedStatusPayload(false);
+          return {
+            content: [
+              {
+                type: "text",
+                text: updated.fastMode
+                  ? "Đã bật chế độ Trực tiếp 1 lượt (tiết kiệm 80–95% quota, không quét shell)."
+                  : "Đã chuyển về chế độ Tự động (cho phép Codex đọc thêm tệp trong repo khi cần).",
               },
             ],
             structuredContent: fresh,
@@ -1249,7 +1281,7 @@ mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function bootstrapServer(): Promise<void> {
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  console.error("Codex, Claude & Multi-Provider MCP App Server v2.3.0 running on stdio.");
+  console.error("Codex, Claude & Multi-Provider MCP App Server v2.4.0 running on stdio.");
 }
 
 bootstrapServer().catch((fatalErr: unknown) => {

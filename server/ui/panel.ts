@@ -35,12 +35,12 @@ const STRATEGY_ITEMS: Array<{ key: RoutingStrategy; label: string; tip: string }
   {
     key: "auto-failover",
     label: "Dự phòng",
-    tip: "Hết hạn mức 429 hoặc lỗi 401 sẽ tự chuyển sang tài khoản kế tiếp.",
+    tip: "Khuyên dùng như Codex gốc: giữ cố định 1 tài khoản để ăn 95% cache, hết hạn mức mới tự nhảy tài khoản kế tiếp.",
   },
   {
     key: "round-robin",
     label: "Xoay vòng",
-    tip: "Chia đều lần lượt các lượt hỏi qua các tài khoản sẵn sàng.",
+    tip: "Chia đều lần lượt các câu hỏi độc lập qua các tài khoản sẵn sàng (lưu ý nhảy acc sẽ tách cache phiên).",
   },
   {
     key: "pinned",
@@ -134,7 +134,7 @@ function clearConfirm(): void {
   uiState.confirmKey = null;
 }
 
-const app = new App({ name: "codex-claude-ai-studio", version: "2.3.0" }, {});
+const app = new App({ name: "codex-claude-ai-studio", version: "2.4.0" }, {});
 
 function createIcon(paths: string[], size = 14): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -1127,40 +1127,45 @@ function renderControlsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     box.appendChild(sField);
 
     const reuseOn = snapshot.reuseSessions !== false;
+    const fastOn = Boolean(snapshot.fastMode);
     const openCount = snapshot.activeSessionCount ?? 0;
     const sesField = el("div", "row-field");
     const sesHead = el("div", "row-head");
-    sesHead.appendChild(el("span", "label", "Phiên hỏi"));
-    const sesStatus = reuseOn
-      ? openCount > 0
-        ? `Giữ cache · ${openCount} phiên`
-        : "Giữ cache (80–95%)"
-      : "Mỗi lượt phiên mới";
-    sesHead.appendChild(el("span", "muted num", sesStatus));
+    sesHead.appendChild(el("span", "label", "Tối ưu quota"));
+    const statusParts: string[] = [
+      reuseOn
+        ? openCount > 0
+          ? `Cache · ${openCount} phiên`
+          : "Cache 80–95%"
+        : "Phiên đơn",
+      fastOn ? "1 lượt nhanh" : "Tự đọc repo",
+    ];
+    sesHead.appendChild(el("span", "muted num", statusParts.join(" · ")));
     sesField.appendChild(sesHead);
 
     const sesRow = el("div", "quick-row");
     const keepBtn = el("button", reuseOn ? "pill-btn active" : "pill-btn", "Giữ phiên");
-    keepBtn.title = "Nối tiếp phiên cùng dự án để tận dụng prompt cache 80–95%.";
+    keepBtn.title = "Nối tiếp phiên cùng dự án để tận dụng prompt cache 80–95% như Codex gốc.";
     keepBtn.disabled = uiState.isBusy;
     keepBtn.addEventListener("click", () => {
-      if (reuseOn) return;
-      void runAction("codex_account_manage", { action: "set_reuse_sessions", enabled: true });
+      void runAction("codex_account_manage", {
+        action: "set_reuse_sessions",
+        enabled: !reuseOn,
+      });
     });
 
-    const freshEachBtn = el(
-      "button",
-      !reuseOn ? "pill-btn active" : "pill-btn",
-      "Phiên mới mỗi lượt"
-    );
-    freshEachBtn.title = "Mỗi lần hỏi mở một phiên độc lập (không giữ ngữ cảnh cũ).";
-    freshEachBtn.disabled = uiState.isBusy;
-    freshEachBtn.addEventListener("click", () => {
-      if (!reuseOn) return;
-      void runAction("codex_account_manage", { action: "set_reuse_sessions", enabled: false });
+    const fastBtn = el("button", fastOn ? "pill-btn active" : "pill-btn", "1 lượt nhanh");
+    fastBtn.title =
+      "Trả lời trực tiếp 1 lượt từ câu hỏi + tệp đính kèm (không mở shell quét repo, tiết kiệm 80–95% quota).";
+    fastBtn.disabled = uiState.isBusy;
+    fastBtn.addEventListener("click", () => {
+      void runAction("codex_account_manage", {
+        action: "set_fast_mode",
+        enabled: !fastOn,
+      });
     });
 
-    sesRow.append(keepBtn, freshEachBtn);
+    sesRow.append(keepBtn, fastBtn);
 
     if (reuseOn && openCount > 0) {
       const resetSesBtn = el("button", "pill-btn", "Phiên mới");
@@ -1502,9 +1507,14 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       if (planLabel) {
         titleLine.appendChild(el("span", "badge", planLabel));
       }
+      const isCodexHealthy =
+        acc.isEnabled && acc.hasAuthFile && !acc.isAuthExpired && !acc.isInCooldown;
       if (acc.isActivePrimary) {
-        titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
-      } else if (!acc.hasAuthFile || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
+        titleLine.appendChild(
+          el("span", isCodexHealthy ? "badge ok" : "badge", isCodexHealthy ? "Đang dùng" : "Đang chọn")
+        );
+      }
+      if (!isCodexHealthy) {
         titleLine.appendChild(el("span", tone.badge, tone.label));
       }
       left.appendChild(titleLine);
@@ -1692,9 +1702,14 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
       if (displayName.toLowerCase() !== acc.alias.toLowerCase()) {
         titleLine.appendChild(el("span", "muted mono", acc.alias));
       }
+      const isClaudeHealthy =
+        acc.isEnabled && acc.hasAuthState && !acc.isAuthExpired && !acc.isInCooldown;
       if (acc.isActivePrimary) {
-        titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
-      } else if (!acc.hasAuthState || acc.isAuthExpired || acc.isInCooldown || !acc.isEnabled) {
+        titleLine.appendChild(
+          el("span", isClaudeHealthy ? "badge ok" : "badge", isClaudeHealthy ? "Đang dùng" : "Đang chọn")
+        );
+      }
+      if (!isClaudeHealthy) {
         titleLine.appendChild(el("span", tone.badge, tone.label));
       }
       left.appendChild(titleLine);
@@ -1746,6 +1761,18 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
         renderApp();
       });
       actions.appendChild(renameBtn);
+
+      if (acc.isInCooldown) {
+        const clearBtn = el("button", "btn btn-ghost", "Mở lại");
+        clearBtn.disabled = uiState.isBusy;
+        clearBtn.addEventListener("click", () => {
+          void runAction("claude_account_manage", {
+            action: "clear_cooldown",
+            alias: acc.alias,
+          });
+        });
+        actions.appendChild(clearBtn);
+      }
 
       const toggleBtn = el("button", "btn btn-ghost", acc.isEnabled ? "Tắt" : "Bật");
       toggleBtn.disabled = uiState.isBusy;
@@ -1843,8 +1870,21 @@ function renderAccountsTab(snapshot: PanelSnapshotPayload): HTMLElement {
     const left = el("div", "list-left");
     const titleLine = el("div", "list-title-line");
     titleLine.append(el("span", tone.dot), el("span", "list-name", p.name));
-    if (p.isActive) titleLine.appendChild(el("span", "badge ok", "Đang dùng"));
-    else titleLine.appendChild(el("span", tone.badge, tone.label));
+    const isLocalCompat = p.preset === "ollama" || p.preset === "lmstudio";
+    const isCompatHealthy =
+      p.isEnabled &&
+      p.liveProbeStatus !== "AUTH_EXPIRED" &&
+      p.liveProbeStatus !== "RATE_LIMIT" &&
+      p.liveProbeStatus !== "ERROR" &&
+      (isLocalCompat || p.hasApiKey);
+    if (p.isActive) {
+      titleLine.appendChild(
+        el("span", isCompatHealthy ? "badge ok" : "badge", isCompatHealthy ? "Đang dùng" : "Đang chọn")
+      );
+    }
+    if (!isCompatHealthy) {
+      titleLine.appendChild(el("span", tone.badge, tone.label));
+    }
     left.appendChild(titleLine);
 
     const keyPart = p.apiKeyMasked

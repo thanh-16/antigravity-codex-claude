@@ -18,6 +18,7 @@ import {
   getIsolatedFallbackWorkingDir,
   isSameOrInsidePath,
   isSensitiveFilename,
+  loadSafeContextFiles,
 } from "./path-guard.js";
 import type {
   AccountQuotaSnapshot,
@@ -584,7 +585,7 @@ export const defaultCodexAppServerProbe: CodexAppServerProberFn = async (
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "chatgpt-codex-mcp-bridge", version: "2.3.0" },
+            clientInfo: { name: "chatgpt-codex-mcp-bridge", version: "2.4.0" },
             capabilities: { experimentalApi: true },
           },
         })}\n`
@@ -1031,7 +1032,8 @@ export class CodexRunner {
 
   public async fetchAccountQuota(
     account: AccountRecord,
-    forceRefresh = false
+    forceRefresh = false,
+    allowStale = false
   ): Promise<AccountQuotaSnapshot | null> {
     if (
       !account.isEnabled ||
@@ -1061,6 +1063,11 @@ export class CodexRunner {
     if (!forceRefresh && cached && cached.mtimeMs === mtimeMs) {
       const ttl = cached.quota ? QUOTA_CACHE_TTL_MS : QUOTA_ERROR_CACHE_TTL_MS;
       if (Date.now() - cached.fetchedAtMs < ttl) {
+        return cached.quota;
+      }
+      if (allowStale && cached.quota !== null) {
+        // Stale-while-revalidate: serve instant UI response (< 5ms) and refresh silently in background
+        void this.fetchAccountQuota(account, false, false);
         return cached.quota;
       }
     }
@@ -1270,6 +1277,24 @@ export class CodexRunner {
     });
   }
 
+  private isAccountExhaustedInFreshQuotaCache(
+    alias: string,
+    nowMs: number = Date.now()
+  ): boolean {
+    const cached = this.quotaCache.get(alias);
+    if (!cached || !cached.quota) return false;
+    if (nowMs - cached.fetchedAtMs >= QUOTA_CACHE_TTL_MS) return false;
+    const q = cached.quota;
+    if (!q.ordinaryUsageAllowed) return true;
+    const hasPaidFallback = q.unlimitedCredits || q.hasCredits;
+    if (!hasPaidFallback) {
+      if (q.primary?.remainingPercent === 0 || q.secondary?.remainingPercent === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public async runAsk(
     options: CodexAskOptions,
     activityKind: ActivityKind = "ask"
@@ -1279,18 +1304,62 @@ export class CodexRunner {
       throw new Error("Nội dung câu hỏi (prompt) không được để trống.");
     }
 
-    const validWorkspace =
-      this.validateWorkspaceDirectory(options.workspaceDir, false) ??
-      getIsolatedFallbackWorkingDir();
+    const protectedDirs = this.getProtectedAuthDirs();
+    const validatedWorkspace = this.validateWorkspaceDirectory(
+      options.workspaceDir,
+      false
+    );
+    const loadedFiles = loadSafeContextFiles(
+      options.contextFiles,
+      validatedWorkspace ?? undefined,
+      protectedDirs
+    );
+
+    const poolState = this.pool.loadState();
+    const isolatedDir = getIsolatedFallbackWorkingDir();
+    const forceIsolatedFast =
+      activityKind === "ask" &&
+      (options.fastMode === true ||
+        (options.fastMode === undefined &&
+          Boolean(poolState.fastMode) &&
+          (!validatedWorkspace || loadedFiles.length > 0)));
+    const useFastIsolatedMode = forceIsolatedFast || !validatedWorkspace;
+    const isFastConfigured =
+      activityKind === "ask" &&
+      (options.fastMode === true ||
+        (options.fastMode === undefined && Boolean(poolState.fastMode)));
+
+    const executionDir = useFastIsolatedMode ? isolatedDir : validatedWorkspace!;
+    const logicalWorkspace = validatedWorkspace ?? isolatedDir;
+    const sessionScopeTag = useFastIsolatedMode ? "fast" : "repo";
+
+    let composedPrompt = promptText;
+    if (loadedFiles.length > 0) {
+      const blocks = loadedFiles.map(
+        (file) =>
+          `--- FILE: ${file.displayPath} ---\n${file.content}\n--- END FILE ---`
+      );
+      const guidance = useFastIsolatedMode
+        ? "[Các tệp ngữ cảnh chỉ-đọc đã đính kèm sẵn bên dưới — hãy phân tích trực tiếp và trả lời ngay trong 1 lượt, không gọi công cụ shell quét thư mục]"
+        : "[Các tệp liên quan đã đính kèm sẵn bên dưới — ưu tiên phân tích trực tiếp, chỉ chạy lệnh đọc thêm tệp trong repo nếu thật sự thiếu dữ liệu]";
+      composedPrompt = `${promptText}\n\n${guidance}\n${blocks.join("\n\n")}`;
+    } else if (forceIsolatedFast) {
+      composedPrompt = `${promptText}\n\n[Chế độ 1 lượt nhanh: trả lời trực tiếp dựa trên câu hỏi, không chạy công cụ shell quét thư mục]`;
+    } else if (isFastConfigured && validatedWorkspace) {
+      composedPrompt = `${promptText}\n\n[Chế độ tiết kiệm quota: chỉ đọc đúng tệp tối thiểu thật sự cần thiết trong repo, tránh quét rộng toàn bộ cây thư mục]`;
+    }
+
     const validImages = this.validateImagePaths(options.imagePaths);
     const timeoutMs = this.clampTimeoutMs(options.timeoutSeconds, 240);
 
-    return await this.executeWithFailover({
+    const result = await this.executeWithFailover({
       activityKind,
       requestedAccount: options.account,
       requestedModel: options.model,
       requestedEffort: options.reasoningEffort,
-      workingDir: validWorkspace,
+      workingDir: executionDir,
+      sessionWorkspaceDir: logicalWorkspace,
+      sessionScopeTag,
       timeoutMs,
       newSession: options.newSession === true,
       allowSessionReuse: activityKind === "ask",
@@ -1315,7 +1384,7 @@ export class CodexRunner {
           "--skip-git-repo-check",
           "--json",
           "-C",
-          validWorkspace,
+          executionDir,
           "-m",
           effectiveModel,
           "-c",
@@ -1338,9 +1407,14 @@ export class CodexRunner {
         } else {
           args.push("-");
         }
-        return { cliArgs: args, stdinPrompt: promptText };
+        return { cliArgs: args, stdinPrompt: composedPrompt };
       },
     });
+
+    if (isFastConfigured) {
+      result.fastModeUsed = true;
+    }
+    return result;
   }
 
   public async runReview(options: CodexReviewOptions): Promise<CodexRunSuccess> {
@@ -1492,6 +1566,8 @@ export class CodexRunner {
     requestedModel?: string;
     requestedEffort?: ReasoningEffort;
     workingDir: string;
+    sessionWorkspaceDir?: string;
+    sessionScopeTag?: string;
     timeoutMs: number;
     newSession?: boolean;
     allowSessionReuse?: boolean;
@@ -1506,9 +1582,42 @@ export class CodexRunner {
     ) => { cliArgs: string[]; stdinPrompt: string | null };
   }): Promise<CodexRunSuccess> {
     const execSpec = this.getExecutableSpec();
-    const { state, orderedAccounts } = this.pool.selectExecutionCandidates(
+    const selected = this.pool.selectExecutionCandidates(
       params.requestedAccount
     );
+    const state = selected.state;
+    let orderedAccounts = selected.orderedAccounts;
+
+    // Proactively demote ready accounts known to have 0% remaining quota in fresh cache,
+    // while keeping truly degraded (401 expired / active 429 cooldown) accounts strictly last.
+    if (!params.requestedAccount && orderedAccounts.length > 1) {
+      const nowMs = Date.now();
+      const isDegradedAccount = (acc: AccountRecord): boolean => {
+        if (acc.isAuthExpired) return true;
+        if (acc.cooldownUntilUtc) {
+          const untilMs = Date.parse(acc.cooldownUntilUtc);
+          if (!Number.isNaN(untilMs) && untilMs > nowMs) return true;
+        }
+        return false;
+      };
+
+      const readyCandidates = orderedAccounts.filter((acc) => !isDegradedAccount(acc));
+      const degradedCandidates = orderedAccounts.filter(isDegradedAccount);
+      const readyWithBudget = readyCandidates.filter(
+        (acc) => !this.isAccountExhaustedInFreshQuotaCache(acc.alias, nowMs)
+      );
+
+      if (readyWithBudget.length > 0 && readyWithBudget.length < readyCandidates.length) {
+        const readyExhausted = readyCandidates.filter((acc) =>
+          this.isAccountExhaustedInFreshQuotaCache(acc.alias, nowMs)
+        );
+        orderedAccounts = [
+          ...readyWithBudget,
+          ...readyExhausted,
+          ...degradedCandidates,
+        ];
+      }
+    }
 
     const effectiveEffort: ReasoningEffort =
       params.requestedEffort ?? state.defaultReasoningEffort;
@@ -1521,10 +1630,17 @@ export class CodexRunner {
 
     const enablePersistentSession =
       params.allowSessionReuse === true && state.reuseSessions !== false;
-    const canonicalWorkspace = canonicalizePathForComparison(params.workingDir);
+    const baseCanonicalWs = canonicalizePathForComparison(
+      params.sessionWorkspaceDir ?? params.workingDir
+    );
+    const canonicalWorkspace = params.sessionScopeTag
+      ? `${baseCanonicalWs}#${params.sessionScopeTag}`
+      : baseCanonicalWs;
 
     if (enablePersistentSession && params.newSession && !params.requestedAccount) {
-      this.clearWorkspaceSessions(canonicalWorkspace);
+      this.clearWorkspaceSessions(baseCanonicalWs);
+      this.clearWorkspaceSessions(`${baseCanonicalWs}#fast`);
+      this.clearWorkspaceSessions(`${baseCanonicalWs}#repo`);
     }
 
     const overallDeadlineMs = Date.now() + params.timeoutMs;

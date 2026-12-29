@@ -37,7 +37,7 @@ const VALID_EFFORTS: ReadonlySet<string> = new Set([
 ]);
 const DEFAULT_ALIAS = "default";
 const DEFAULT_MODEL = "gpt-6.3-astra";
-const DEFAULT_EFFORT: ReasoningEffort = "high";
+const DEFAULT_EFFORT: ReasoningEffort = "medium";
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const MAX_RECENT_ACTIVITY = 30;
 
@@ -255,12 +255,22 @@ export class AccountPoolManager {
   }
 
   private static killLoginChildTree(child: ChildProcess): void {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     if (process.platform === "win32" && child.pid) {
       try {
         const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
           windowsHide: true,
           stdio: "ignore",
           shell: false,
+        });
+        killer.on("error", () => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore fallback kill error
+          }
         });
         killer.unref();
         return;
@@ -310,6 +320,7 @@ export class AccountPoolManager {
       defaultReasoningEffort: DEFAULT_EFFORT,
       cooldownMinutesOnRateLimit: DEFAULT_COOLDOWN_MINUTES,
       reuseSessions: true,
+      fastMode: false,
       accounts: [defaultRecord],
       recentActivity: [],
     };
@@ -397,6 +408,7 @@ export class AccountPoolManager {
           ? parsed.cooldownMinutesOnRateLimit
           : DEFAULT_COOLDOWN_MINUTES,
       reuseSessions: parsed.reuseSessions !== false,
+      fastMode: Boolean(parsed.fastMode),
       accounts: mergedAccounts,
       recentActivity: normalizedActivity,
     };
@@ -686,6 +698,13 @@ export class AccountPoolManager {
     return state;
   }
 
+  public setFastMode(enabled: boolean): PoolState {
+    const state = this.loadState();
+    state.fastMode = Boolean(enabled);
+    this.saveState(state);
+    return state;
+  }
+
   public recordFailure(
     alias: string,
     failureKind: FailureKind,
@@ -850,6 +869,7 @@ export class AccountPoolManager {
     if (!target) {
       throw new Error(`Tài khoản '${alias}' chưa tồn tại trong danh sách.`);
     }
+    target.isEnabled = true;
     state.activeAccount = alias;
     this.saveState(state);
     return state;
@@ -1084,6 +1104,7 @@ export class AccountPoolManager {
       defaultReasoningEffort: state.defaultReasoningEffort,
       cooldownMinutesOnRateLimit: state.cooldownMinutesOnRateLimit,
       reuseSessions: state.reuseSessions !== false,
+      fastMode: Boolean(state.fastMode),
       availableModels: this.readAvailableModelCatalog(state),
       totalCalls,
       totalUsage,
